@@ -1,11 +1,11 @@
+
 {
   "name": "zyntra-bot",
-  "version": "1.1.0",
-  "description": "ZYNTRA BOT - Multi Channel Telegram Bot with non-gambling deposits",
+  "version": "1.0.0",
+  "description": "ZYNTRA BOT - Multi Channel Telegram Bot",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "check": "node --check server.js"
+    "start": "node server.js"
   },
   "engines": {
     "node": ">=18"
