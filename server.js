@@ -1,0 +1,1956 @@
+const express = require("express");
+const crypto = require("crypto");
+const https = require("https");
+const { Telegraf, Markup } = require("telegraf");
+const QRCode = require("qrcode");
+const Tesseract = require("tesseract.js");
+
+const app = express();
+app.use(express.json({ limit: "1mb" }));
+
+// Short-lived QR image cache. Telegram fetches the QR from this public
+// endpoint instead of Render uploading a multipart image to sendPhoto.
+const depositQrImages = new Map();
+
+app.get("/deposit-qr/:key.png", (req, res) => {
+  const item = depositQrImages.get(req.params.key);
+  if (!item || item.expiresAt < Date.now()) {
+    depositQrImages.delete(req.params.key);
+    return res.status(404).send("QR expired");
+  }
+  res.set({
+    "Content-Type": "image/png",
+    "Cache-Control": "no-store, max-age=0",
+    "X-Content-Type-Options": "nosniff"
+  });
+  return res.status(200).send(item.buffer);
+});
+
+const PORT = process.env.PORT || 10000;
+const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const APP_URL = (process.env.APP_URL || "").replace(/\/+$/, "");
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
+const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
+
+const OWNER_ID = "7927224931";
+const BOT_USERNAME = "PAPA_SAI_PANGA_BOT";
+const BOT_NAME = "ZYNTRA BOT";
+
+if (!BOT_TOKEN || !APP_URL || !SUPABASE_URL || !SUPABASE_SECRET_KEY) {
+  throw new Error("Required environment variables missing");
+}
+
+const WEBHOOK_SECRET = crypto.createHash("sha256").update(BOT_TOKEN).digest("hex");
+// Avoid stale keep-alive sockets to Telegram API. This helps prevent
+// intermittent ECONNRESET / "socket hang up" errors on sendPhoto requests.
+const telegramHttpsAgent = new https.Agent({ keepAlive: false });
+const bot = new Telegraf(BOT_TOKEN, {
+  telegram: { agent: telegramHttpsAgent }
+});
+const sessions = new Map();
+let botInfo = null;
+
+async function supabaseRpc(functionName, params = {}) {
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${functionName}`, {
+    method: "POST",
+    headers: {
+      apikey: SUPABASE_SECRET_KEY,
+      Authorization: `Bearer ${SUPABASE_SECRET_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(params)
+  });
+
+  const result = await response.text();
+
+  if (!response.ok) {
+    console.error("Supabase RPC:", functionName, response.status, result);
+    throw new Error("DATABASE_ERROR");
+  }
+
+  return result ? JSON.parse(result) : null;
+}
+
+async function supabaseTable(path, options = {}) {
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    method: options.method || "GET",
+    headers: {
+      apikey: SUPABASE_SECRET_KEY,
+      Authorization: `Bearer ${SUPABASE_SECRET_KEY}`,
+      "Content-Type": "application/json",
+      Prefer: options.prefer || "return=representation"
+    },
+    ...(options.body ? { body: JSON.stringify(options.body) } : {})
+  });
+
+  const body = await response.text();
+
+  if (!response.ok) {
+    console.error("Supabase REST:", response.status, body);
+    throw new Error("DATABASE_ERROR");
+  }
+
+  return body ? JSON.parse(body) : null;
+}
+
+const BUTTONS = {
+  owner: {
+    addChannel: "➕ Add Channel",
+    manageChannels: "📢 Manage Channels",
+    removeChannel: "🗑️ Remove Channel",
+    pause: "⏸️ Pause / Resume Channel",
+    channelAdmins: "🛡️ Manage Channel Admins",
+    ownerPanel: "👑 Owner Panel",
+    adminPanel: "🛡️ Admin Panel",
+    backDashboard: "↩️ Back to Channel Dashboard",
+    backOwner: "↩️ Back to Owner Panel",
+    scanners: "🔍 Manage Scanners",
+    announcement: "📣 Announcement",
+    status: "🤖 Bot Status",
+    settings: "🛠️ Bot Settings",
+    reports: "📊 Reports",
+    logs: "📋 Activity Logs",
+    allUsers: "👥 User Management",
+    payments: "💳 Payment Records",
+    history: "📜 Broadcast History"
+  },
+
+  user: {
+    register: "📝 Register Now",
+    addVotes: "🗳️ Add Votes",
+    balance: "💰 Check Balance",
+    profile: "👤 My Profile",
+    addDeposit: "💳 Add Deposit",
+    walletHistory: "📜 Wallet History",
+    switchChannel: "🔄 Switch Channel"
+  },
+
+  admin: {
+    channel: "📊 Channel Dashboard",
+    switchChannel: "🔄 Switch Channel",
+    back: "↩️ Back to Channel Dashboard",
+    users: "👥 User Management",
+    reports: "📈 Channel Reports",
+    announcement: "📣 Announcement",
+    scanners: "🔍 Manage Scanners"
+  }
+};
+
+const isOwner = ctx => String(ctx.from?.id) === OWNER_ID;
+
+const cleanButton = v =>
+  String(v || "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+
+const setSession = (ctx, data) =>
+  sessions.set(String(ctx.from.id), data);
+
+const getSession = ctx =>
+  sessions.get(String(ctx.from.id));
+
+function ownerKeyboard() {
+  const b = BUTTONS.owner;
+
+  return Markup.keyboard([
+    [b.addChannel, b.manageChannels],
+    [b.removeChannel, b.pause],
+    [b.channelAdmins],
+    [b.scanners, b.announcement],
+    [b.status, b.settings],
+    [b.reports, b.logs],
+    [b.allUsers, b.payments],
+    [b.history],
+    ["↩️ Back to User Dashboard"]
+  ]).resize();
+}
+
+function userKeyboard() {
+  const b = BUTTONS.user;
+
+  return Markup.keyboard([
+    [b.register, b.addVotes],
+    [b.balance, b.profile],
+    [b.addDeposit, b.walletHistory],
+    [b.switchChannel]
+  ]).resize();
+}
+
+function channelAdminKeyboard() {
+  const b = BUTTONS.admin;
+
+  return Markup.keyboard([
+    [b.channel, b.switchChannel],
+    [b.users, b.reports],
+    [b.announcement, b.scanners],
+    ["↩️ Back to User Dashboard"]
+  ]).resize();
+}
+
+function channelUserDashboardKeyboard(isAdminUser = false, isOwnerUser = false) {
+  const b = BUTTONS.user;
+
+  const rows = [
+    [b.register, b.addVotes],
+    [b.balance, b.profile],
+    [b.addDeposit, b.walletHistory],
+    [b.switchChannel]
+  ];
+
+  if (isAdminUser) rows.push(["🛡️ Admin Panel"]);
+  if (isOwnerUser) rows.push(["👑 Owner Panel"]);
+
+  return Markup.keyboard(rows).resize();
+}
+
+/* Paused channels remain visible and selectable. */
+async function getActiveChannels() {
+  return await supabaseTable(
+    "bot_channels?select=id,channel_id,channel_name,channel_username,channel_link,is_active,pause_reason,pause_mode,pause_buttons&order=created_at.asc"
+  );
+}
+
+async function getJoinedChannels(ctx, channels) {
+  const joined = [];
+
+  for (const channel of channels) {
+    try {
+      const member = await bot.telegram.getChatMember(
+        channel.channel_id,
+        ctx.from.id
+      );
+
+      if (
+        ["creator", "administrator", "member"].includes(member.status) ||
+        (member.status === "restricted" && member.is_member)
+      ) {
+        joined.push(channel);
+      }
+    } catch (e) {
+      console.error("Membership check failed:", channel.channel_id, e.message);
+    }
+  }
+
+  return joined;
+}
+
+async function getAdminChannels(telegramId) {
+  const result = await supabaseRpc("get_accessible_channels", {
+    p_telegram_id: String(telegramId)
+  });
+
+  if (!result?.ok) return [];
+
+  return result.channels || [];
+}
+
+function channelJoinKeyboard(channels) {
+  const rows = channels
+    .filter(c => c.channel_link || c.channel_username)
+    .map(c => [
+      Markup.button.url(
+        "📢 Join " + (c.channel_name || "Channel"),
+        c.channel_link ||
+          `https://t.me/${String(c.channel_username).replace(/^@/, "")}`
+      )
+    ]);
+
+  rows.push([
+    Markup.button.callback(
+      "✅ I Joined — Check Again",
+      "check_membership"
+    )
+  ]);
+
+  return Markup.inlineKeyboard(rows);
+}
+
+async function showUserChannelPicker(ctx, channels, joined = []) {
+  if (!channels.length) {
+    return ctx.reply(
+      "Abhi koi channel available nahi hai. Kripya baad mein /start karein.",
+      userKeyboard()
+    );
+  }
+
+  if (!joined.length) {
+    return ctx.reply(
+      `👋 ZYNTRA BOT mein swagat hai!\n\nApp use karne ke liye pehle neeche diye gaye channel(s) join karein. Join karne ke baad ‘I Joined — Check Again’ dabayein.`,
+      channelJoinKeyboard(channels)
+    );
+  }
+
+  setSession(ctx, {
+    action: "user_channel_pick",
+    channels: joined
+  });
+
+  const rows = joined.map((c, i) => [
+    Markup.button.callback(
+      `${i + 1}. ${c.channel_name}${c.is_active ? "" : " ⏸️ Paused"}`,
+      `select_channel:${c.id}`
+    )
+  ]);
+
+  return ctx.reply(
+    "👋 ZYNTRA BOT mein swagat hai!\n\nAap kis channel ka dashboard kholna chahte hain?",
+    Markup.inlineKeyboard(rows)
+  );
+}
+
+async function showChannelDashboard(ctx, channel, admin = false) {
+  const ownerUser = isOwner(ctx);
+  const adminUser = ownerUser || admin;
+
+  sessions.set(String(ctx.from.id), {
+    action: "active_channel",
+    channel,
+    admin: adminUser
+  });
+
+  const statusLine = channel.is_active
+    ? ""
+    : `\n\n⏸️ Channel paused hai.\nReason: ${channel.pause_reason || "Owner ne temporarily pause kiya hai."}`;
+
+  return ctx.reply(
+    `📢 ${channel.channel_name}\n\n👤 User Dashboard\n\nChannel select ho gaya hai. Registration filhaal OFF hai.${statusLine}`,
+    channelUserDashboardKeyboard(adminUser, ownerUser)
+  );
+}
+
+async function loadOwnerChannels() {
+  const data = await supabaseRpc("get_accessible_channels", {
+    p_telegram_id: OWNER_ID
+  });
+
+  if (!data?.ok) throw new Error("CHANNEL_LIST_FAILED");
+
+  return data.channels || [];
+}
+
+async function showMainMenu(ctx) {
+  sessions.delete(String(ctx.from.id));
+
+  try {
+    if (isOwner(ctx)) {
+      const channels = await loadOwnerChannels();
+
+      if (!channels.length) {
+        return ctx.reply(
+          `👑 ${BOT_NAME}\n\nAbhi koi channel nahi hai. Owner Panel se channel add karein.`,
+          ownerKeyboard()
+        );
+      }
+
+      setSession(ctx, {
+        action: "owner_channel_pick",
+        channels
+      });
+
+      return ctx.reply(
+        `👑 ${BOT_NAME}\n\nPehle channel select karein jiska dashboard kholna hai:`,
+        Markup.inlineKeyboard(
+          channels.map(c => [
+            Markup.button.callback(
+              `📢 ${c.channel_name}${c.is_active ? "" : " ⏸️ Paused"}`,
+              `select_owner_channel:${c.id}`
+            )
+          ])
+        )
+      );
+    }
+
+    const allChannels = await getActiveChannels();
+    const joined = await getJoinedChannels(ctx, allChannels);
+    const adminChannels = await getAdminChannels(ctx.from.id);
+
+    const adminJoined = joined.filter(c =>
+      adminChannels.some(a => String(a.id) === String(c.id))
+    );
+
+    return showUserChannelPicker(
+      ctx,
+      allChannels,
+      adminJoined.length ? adminJoined : joined
+    );
+
+  } catch (e) {
+    console.error("User start:", e);
+    return ctx.reply(
+      "App channels load nahi ho paaye. Thodi der baad /start karein."
+    );
+  }
+}
+
+function normalizeChannelInput(value) {
+  const input = String(value || "").trim();
+
+  if (/^https?:\/\/(www\.)?t\.me\//i.test(input)) {
+    try {
+      const slug = new URL(input).pathname.split("/").filter(Boolean)[0];
+
+      if (!slug || slug.startsWith("+") || slug === "c") return null;
+
+      return "@" + slug.replace(/^@/, "");
+    } catch {
+      return null;
+    }
+  }
+
+  if (input.startsWith("@")) return input;
+  if (/^-100\d+$/.test(input) || /^\d+$/.test(input)) return input;
+
+  return null;
+}
+
+async function processAddChannel(ctx, value) {
+  const channelInput = normalizeChannelInput(value);
+
+  if (!channelInput) {
+    return ctx.reply("❌ @username ya valid Telegram Channel ID bhejein.");
+  }
+
+  await ctx.reply("🔍 Channel verify ho raha hai...");
+
+  try {
+    const chat = await bot.telegram.getChat(channelInput);
+
+    if (chat.type !== "channel") {
+      return ctx.reply("❌ Ye Telegram channel nahi hai.");
+    }
+
+    const member = await bot.telegram.getChatMember(chat.id, botInfo.id);
+
+    if (!["administrator", "creator"].includes(member.status)) {
+      return ctx.reply(
+        `❌ Bot ko channel Admin banayein: @${BOT_USERNAME}`
+      );
+    }
+
+    const result = await supabaseRpc("add_bot_channel", {
+      p_owner_telegram_id: OWNER_ID,
+      p_channel_id: String(chat.id),
+      p_channel_name: chat.title || "Unnamed Channel",
+      p_channel_username: chat.username ? "@" + chat.username : null,
+      p_channel_link: chat.username
+        ? `https://t.me/${chat.username}`
+        : chat.invite_link || null
+    });
+
+    if (!result?.ok) {
+      return ctx.reply(
+        result?.message || "❌ Channel add nahi ho saka.",
+        ownerKeyboard()
+      );
+    }
+
+    await supabaseRpc("set_channel_bot_admin_status", {
+      p_owner_telegram_id: OWNER_ID,
+      p_channel_id: result.channel_db_id,
+      p_is_admin: true
+    });
+
+    sessions.delete(String(ctx.from.id));
+
+    return ctx.reply(
+      `✅ CHANNEL ADDED\n\n📢 ${chat.title}\n🆔 ${chat.id}\n🤖 Bot Admin: Yes`,
+      ownerKeyboard()
+    );
+
+  } catch (e) {
+    console.error("Add channel:", e);
+    return ctx.reply(
+      "❌ Channel verify/add nahi ho saka. Bot permissions aur database check karein."
+    );
+  }
+}
+
+async function showManageChannels(ctx) {
+  try {
+    const channels = await loadOwnerChannels();
+
+    if (!channels.length) {
+      return ctx.reply("📢 Abhi koi channel add nahi hai.", ownerKeyboard());
+    }
+
+    const msg = channels.map((c, i) =>
+      `${i + 1}. ${c.channel_name}\n🆔 ${c.channel_id}\n👤 ${c.channel_username || "Private"}\n🤖 Bot Admin: ${c.bot_is_admin ? "Yes" : "No"}\n📌 Status: ${c.is_active ? "Active" : "Paused"}` +
+      `${c.pause_reason ? `\n📝 Reason: ${c.pause_reason}` : ""}` +
+      `${c.channel_link ? `\n🔗 ${c.channel_link}` : ""}`
+    ).join("\n\n");
+
+    return ctx.reply(
+      `📢 MANAGE CHANNELS\nTotal: ${channels.length}\n\n${msg}`,
+      ownerKeyboard()
+    );
+
+  } catch (e) {
+    console.error(e);
+    return ctx.reply("❌ Channels load nahi ho sake.", ownerKeyboard());
+  }
+}
+
+async function chooseChannel(ctx, action, prompt) {
+  const channels = await loadOwnerChannels();
+
+  if (!channels.length) {
+    return ctx.reply("📢 Pehle Add Channel se channel add karein.", ownerKeyboard());
+  }
+
+  setSession(ctx, { action, channels });
+
+  return ctx.reply(
+    `${prompt}\n\n${channels.map((c, i) => `${i + 1}. ${c.channel_name} — ${c.is_active ? "Active" : "Paused"}`).join("\n")}\n\nChannel ka number bhejein. Cancel: /cancel`
+  );
+}
+
+async function showChannelAdmins(ctx, channel) {
+  try {
+    const result = await supabaseRpc(
+      "get_channel_admins_and_scanners",
+      {
+        p_channel_id: channel.id,
+        p_admin_telegram_id: String(ctx.from.id)
+      }
+    );
+
+    if (!result?.ok) {
+      return ctx.reply(
+        result?.message || result?.error || "❌ Admin list load nahi hui.",
+        ownerKeyboard()
+      );
+    }
+
+    const admins = (result.admins || []).filter(
+      a => String(a.telegram_id) !== OWNER_ID
+    );
+
+    const enriched = await Promise.all(
+      admins.map(async a => {
+        try {
+          const chat = await bot.telegram.getChat(a.telegram_id);
+
+          return {
+            ...a,
+            display_name:
+              [chat.first_name, chat.last_name].filter(Boolean).join(" ") ||
+              (chat.username ? `@${chat.username}` : "Telegram User")
+          };
+
+        } catch {
+          return { ...a, display_name: "Name unavailable" };
+        }
+      })
+    );
+
+    const rows = enriched.map(a => [
+      Markup.button.callback(
+        `➖ Remove ${a.display_name === "Name unavailable" ? a.telegram_id : a.display_name}`,
+        `remove_channel_admin:${channel.id}:${a.telegram_id}`
+      )
+    ]);
+
+    rows.push([
+      Markup.button.callback(
+        "➕ Add Admin",
+        `add_channel_admin:${channel.id}`
+      )
+    ]);
+
+    const list = enriched.length
+      ? enriched.map((a, i) =>
+          `${i + 1}. ${a.display_name}\n   Telegram ID: ${a.telegram_id}\n   Assigned: ${a.created_at ? new Date(a.created_at).toLocaleString("en-IN") : "Unknown"}`
+        ).join("\n\n")
+      : "Abhi Owner ke alawa koi admin assigned nahi hai.";
+
+    return ctx.reply(
+      `🛡️ CHANNEL ADMINS\n\nChannel: ${channel.channel_name}\nTotal Admins (Owner excluded): ${admins.length}\n\n${list}\n\nKisi admin ko remove karne ke liye uske button par click karein.`,
+      Markup.inlineKeyboard(rows)
+    );
+
+  } catch (e) {
+    console.error("Channel admin list:", e);
+    return ctx.reply(
+      "❌ Admin list load nahi hui. RPC aur access check karein.",
+      ownerKeyboard()
+    );
+  }
+}
+
+async function chooseChannelForRemoval(ctx) {
+  const channels = await loadOwnerChannels();
+
+  if (!channels.length) {
+    return ctx.reply("📢 Koi channel available nahi hai.", ownerKeyboard());
+  }
+
+  return ctx.reply(
+    "⚠️ CHANNEL PERMANENT REMOVAL\n\nChannel select karein. Is action se channel aur usse linked database records delete honge. Ye undo nahi ho sakta.",
+    Markup.inlineKeyboard(
+      channels.map(c => [
+        Markup.button.callback(`🗑️ ${c.channel_name}`, `remove_channel:${c.id}`)
+      ])
+    )
+  );
+}
+
+async function processChannelChoice(ctx, session, text) {
+  const index = Number(text) - 1;
+
+  if (
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= session.channels.length
+  ) {
+    return ctx.reply("❌ List se valid channel number bhejein.");
+  }
+
+  const channel = session.channels[index];
+
+  if (
+    ["admin_channel", "scanner_channel", "announcement_channel"].includes(session.action)
+  ) {
+    setSession(ctx, {
+      action: session.action.replace("_channel", "_target"),
+      channel
+    });
+
+    const next =
+      session.action === "admin_channel"
+        ? "Channel Admin ka Telegram numeric ID aur action bhejein.\nFormat: 123456789 add\nYa: 123456789 remove"
+        : session.action === "scanner_channel"
+          ? "Scanner ka Telegram numeric ID aur action bhejein.\nFormat: 123456789 add\nYa: 123456789 remove"
+          : "Announcement ka message bhejein. Ye selected channel par publish hoga.";
+
+    return ctx.reply(next + "\nCancel: /cancel");
+  }
+}
+
+async function startAnnouncement(ctx) {
+  return chooseChannel(
+    ctx,
+    "announcement_channel",
+    "📣 Kis channel par announcement bhejna hai?"
+  );
+}
+
+async function processAnnouncement(ctx, session, text) {
+  try {
+    await bot.telegram.sendMessage(
+      session.channel.channel_id,
+      text
+    );
+
+    sessions.delete(String(ctx.from.id));
+
+    return ctx.reply(
+      `✅ Announcement ${session.channel.channel_name} par publish ho gaya.`,
+      ownerKeyboard()
+    );
+
+  } catch (e) {
+    console.error(e);
+    return ctx.reply(
+      "❌ Message publish nahi hua. Bot admin permissions check karein."
+    );
+  }
+}
+
+async function processAssignment(ctx, session, text) {
+  const parts = text.trim().split(/\s+/);
+  const targetId = parts[0];
+  const action = (parts[1] || "add").toLowerCase();
+
+  if (!/^\d{5,20}$/.test(targetId) || !["add", "remove"].includes(action)) {
+    return ctx.reply("Format: TelegramID add\nYa: TelegramID remove");
+  }
+
+  if (
+    session.action === "admin_target" &&
+    targetId === OWNER_ID &&
+    action === "remove"
+  ) {
+    return ctx.reply("❌ Owner ko admin list se remove nahi kiya ja sakta.");
+  }
+
+  try {
+    if (session.action === "admin_target") {
+      const result = await supabaseRpc("set_channel_admin", {
+        p_owner_telegram_id: OWNER_ID,
+        p_channel_id: session.channel.id,
+        p_admin_telegram_id: targetId,
+        p_action: action
+      });
+
+      if (!result?.ok) {
+        return ctx.reply(result?.message || "❌ Admin update nahi hua.");
+      }
+
+      if (action === "add") {
+        const access = await supabaseRpc(
+          "get_accessible_channels",
+          { p_telegram_id: targetId }
+        );
+
+        if (!(access?.channels || []).some(
+          c => String(c.id) === String(session.channel.id)
+        )) {
+          return ctx.reply(
+            "⚠️ Admin save hua, lekin access list mein verify nahi hua. RPC/table check karein."
+          );
+        }
+      }
+
+    } else {
+      const result = await supabaseRpc("set_channel_scanner", {
+        p_channel_id: session.channel.id,
+        p_admin_telegram_id: String(ctx.from.id),
+        p_scanner_telegram_id: targetId,
+        p_scanner_name: null,
+        p_action: action
+      });
+
+      if (!result?.ok) {
+        return ctx.reply(result?.message || "❌ Scanner update nahi hua.");
+      }
+    }
+
+    sessions.delete(String(ctx.from.id));
+
+    return ctx.reply(
+      `✅ ${session.action === "admin_target" ? "Channel Admin" : "Scanner"} ${action === "add" ? "assign" : "remove"} ho gaya.`,
+      ownerKeyboard()
+    );
+
+  } catch (e) {
+    console.error(e);
+    return ctx.reply("❌ Update fail hua. Database aur permissions check karein.");
+  }
+}
+
+/* Pause button configuration */
+const PAUSABLE_BUTTONS = [
+  "Register Now",
+  "Add Votes",
+  "Check Balance",
+  "My Profile",
+  "Add Deposit",
+  "Wallet History",
+  "Channel Dashboard",
+  "User Management",
+  "Channel Reports",
+  "Announcement",
+  "Manage Scanners"
+];
+
+function parsePauseButtons(value) {
+  if (Array.isArray(value)) return value;
+
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  return [];
+}
+
+function pauseMessageFor(active, key) {
+  const channel = active?.channel;
+
+  if (!channel || channel.is_active !== false) return null;
+
+  const mode = String(channel.pause_mode || "all").toLowerCase();
+  const selected = parsePauseButtons(channel.pause_buttons);
+
+  if (mode === "specific" && !selected.includes(key)) return null;
+  if (!PAUSABLE_BUTTONS.includes(key)) return null;
+
+  return `⏸️ ${channel.channel_name} filhaal paused hai.\n\n📝 Reason: ${channel.pause_reason || "Owner ne temporarily pause kiya hai."}`;
+}
+
+async function refreshChannel(channelId) {
+  const rows = await supabaseTable(
+    `bot_channels?select=id,channel_id,channel_name,channel_username,channel_link,is_active,pause_reason,pause_mode,pause_buttons&id=eq.${channelId}`
+  );
+
+  return rows?.[0] || null;
+}
+
+
+// ---------------- ZYNTRA DEPOSIT + SCANNER CONFIG ----------------
+async function getScannerConfig(channelId) {
+  const rows = await supabaseTable(`zyntra_scanner_configs?select=*&channel_id=eq.${channelId}&limit=1`);
+  return rows?.[0] || null;
+}
+async function saveScannerConfig(channel, data) {
+  const old = await getScannerConfig(channel.id);
+  const payload = { channel_id: channel.id, telegram_channel_id: String(channel.channel_id), channel_name: channel.channel_name, account_name: data.account_name, upi_id: data.upi_id, qr_file_id: data.qr_file_id, updated_at: new Date().toISOString() };
+  if (old) return supabaseTable(`zyntra_scanner_configs?id=eq.${old.id}`, {method:"PATCH", body:payload});
+  return supabaseTable('zyntra_scanner_configs', {method:'POST', body:payload});
+}
+async function startScannerConfig(ctx) {
+  const channels = await loadOwnerChannels();
+  if (!channels.length) return ctx.reply('Pehle channel add karein.', ownerKeyboard());
+  const buttons = [];
+  for (const c of channels) {
+    const cfg = await getScannerConfig(c.id).catch(()=>null);
+    buttons.push([Markup.button.callback(`${cfg ? '✅' : '⚪'} ${c.channel_name}${cfg ? ' — Configured' : ' — Not set'}`, `scanner_cfg:${c.id}`)]);
+  }
+  return ctx.reply('🔍 SCANNER CONFIGURATION\n\nChannel select karein. Har channel ka scanner alag save hoga.', Markup.inlineKeyboard(buttons));
+}
+async function isChannelPaymentAdmin(telegramId, channelId) {
+  if (String(telegramId) === OWNER_ID) return true;
+  const access = await getAdminChannels(String(telegramId)).catch(()=>[]);
+  return access.some(c => String(c.id) === String(channelId));
+}
+async function sendDepositInstructions(ctx, channel, amount) {
+  // Accept screenshot uploads while payment instructions and QR are visible.
+  setSession(ctx, { action: "deposit_screenshot", channel, amount });
+
+  let cfg;
+  try {
+    cfg = await getScannerConfig(channel.id);
+  } catch (error) {
+    console.error("DEPOSIT scanner config lookup failed:", error);
+    return ctx.reply("❌ Payment details load nahi ho paaye. Thodi der baad dobara try karein.");
+  }
+
+  if (!cfg || !cfg.upi_id || !cfg.account_name) {
+    sessions.delete(String(ctx.from.id));
+    return ctx.reply("❌ Is channel ka payment scanner configure nahi hai. Admin se contact karein.");
+  }
+
+  const upiUri = `upi://pay?pa=${encodeURIComponent(cfg.upi_id)}&pn=${encodeURIComponent(cfg.account_name)}&am=${encodeURIComponent(Number(amount).toFixed(2))}&cu=INR&tn=${encodeURIComponent("ZYNTRA payment")}`;
+  const key = crypto.randomBytes(18).toString("hex");
+  const expiresAt = Date.now() + 30 * 60 * 1000;
+  let qrBuffer;
+
+  try {
+    qrBuffer = await QRCode.toBuffer(upiUri, {
+      type: "png", width: 720, margin: 2, errorCorrectionLevel: "H"
+    });
+    depositQrImages.set(key, { buffer: qrBuffer, expiresAt });
+
+    // Remove the cached QR automatically after 30 minutes.
+    setTimeout(() => depositQrImages.delete(key), 30 * 60 * 1000).unref?.();
+
+    const paymentText = [
+      "💳 PAYMENT DETAILS",
+      "",
+      `Amount: ₹${Number(amount).toFixed(2)}`,
+      `Name: ${cfg.account_name}`,
+      `UPI ID: ${cfg.upi_id}`,
+      "",
+      "Niche diya QR isi amount ke liye hai. Payment karne ke baad screenshot bhejein.",
+      "",
+      "⚠️ Screenshot clear hona chahiye. Amount, Transaction ID aur Date/Time match na hone par request reject ho sakti hai.",
+      "",
+      "Admin bank/UPI record verify karke 24 ghante ke andar update karega.",
+      "",
+      "📩 Please send screenshot of payment."
+    ].join("\n");
+
+    // Send the requested text first, followed by the same URL-served QR image.
+    const textMessage = await ctx.reply(paymentText);
+    const qrUrl = `${APP_URL}/deposit-qr/${key}.png`;
+    const photoMessage = await ctx.replyWithPhoto(qrUrl);
+
+    // Delete both payment instructions and QR from the chat after 30 minutes.
+    const chatId = ctx.chat.id;
+    const messageIds = [textMessage.message_id, photoMessage.message_id];
+    setTimeout(async () => {
+      for (const messageId of messageIds) {
+        try {
+          await ctx.telegram.deleteMessage(chatId, messageId);
+        } catch (error) {
+          // Message may already be deleted or no longer accessible.
+          console.warn("DEPOSIT auto-delete skipped:", messageId, error?.message || error);
+        }
+      }
+    }, 30 * 60 * 1000).unref?.();
+
+    return photoMessage;
+  } catch (error) {
+    depositQrImages.delete(key);
+    console.error("DEPOSIT QR generation/send failed:", error);
+    return ctx.reply("❌ Payment QR abhi generate/send nahi ho paaya. Thodi der baad dobara try karein.");
+  }
+}
+
+async function createDepositRequest(ctx, session, photo) {
+  const fileLink = await ctx.telegram.getFileLink(photo.file_id);
+  const resp = await fetch(fileLink.href);
+  if (!resp.ok) throw new Error('PHOTO_DOWNLOAD_FAILED');
+  const buffer = Buffer.from(await resp.arrayBuffer());
+  if (buffer.length > 8*1024*1024) return ctx.reply('❌ Image bahut badi hai. Compressed clear screenshot bhejein.');
+  let ocrText = '';
+  try {
+    const result = await Tesseract.recognize(buffer, 'eng');
+    ocrText = String(result.data.text || '').slice(0,10000);
+  } catch(e) { console.error('OCR failed:',e.message); }
+  const normalized = ocrText.toLowerCase();
+  const paymentLike = /(upi|paid|payment|transaction|txn|utr|ref(erence)?|₹|inr|rs\.?)/i.test(ocrText);
+  if (!paymentLike || ocrText.trim().length < 12) {
+    return ctx.reply('❌ Screenshot se payment details clearly read nahi ho paayi. Please clear, full aur visible payment screenshot dobara bhejein.');
+  }
+  const txnMatch = ocrText.match(/(?:utr|txn\s*id|transaction\s*id|upi\s*ref(?:erence)?|ref\s*no)\s*[:#-]?\s*([A-Z0-9]{8,30})/i);
+  const amountMatch = ocrText.match(/(?:₹|INR|Rs\.?\s*)\s*([0-9]+(?:\.[0-9]{1,2})?)/i);
+  const txnId = txnMatch ? txnMatch[1].toUpperCase() : null;
+  const amountSeen = amountMatch ? Number(amountMatch[1]) : null;
+  if (amountSeen !== null && Math.abs(amountSeen-session.amount) > 0.01) return ctx.reply(`❌ Screenshot amount ₹${amountSeen.toFixed(2)} hai, lekin request ₹${session.amount.toFixed(2)} ki hai. Sahi payment screenshot bhejein.`);
+  if (txnId) {
+    const dup = await supabaseTable(`zyntra_deposit_requests?select=id,status&transaction_id=eq.${encodeURIComponent(txnId)}&limit=1`);
+    if (dup.length) return ctx.reply('❌ Ye Transaction ID pehle submit ho chuki hai. Duplicate screenshot accept nahi hoga.');
+  }
+  const rows = await supabaseTable('zyntra_deposit_requests', {method:'POST', body:{telegram_id:String(ctx.from.id), username:ctx.from.username||null, display_name:[ctx.from.first_name,ctx.from.last_name].filter(Boolean).join(' '), channel_id:session.channel.id, channel_name:session.channel.channel_name, amount:session.amount, transaction_id:txnId, ocr_text:ocrText.slice(0,4000), screenshot_file_id:photo.file_id, status:'pending'}});
+  const req = rows[0];
+  sessions.delete(String(ctx.from.id));
+  const admins = await supabaseRpc('get_channel_admins_and_scanners',{p_channel_id:session.channel.id,p_admin_telegram_id:OWNER_ID}).catch(()=>null);
+  const ids = new Set([OWNER_ID, ...((admins?.admins||[]).map(a=>String(a.telegram_id)))]);
+  const caption = `💳 NEW DEPOSIT REQUEST #${req.id}\nChannel: ${session.channel.channel_name}\nUser: ${ctx.from.first_name||''} ${ctx.from.last_name||''}\nTelegram ID: ${ctx.from.id}\nAmount: ₹${session.amount.toFixed(2)}\nOCR Transaction ID: ${txnId||'Not detected'}\n\nOCR is only preliminary. Bank/UPI statement verify karke hi approve karein.`;
+  for (const id of ids) {
+    if (id !== OWNER_ID && !(await isChannelPaymentAdmin(id,session.channel.id))) continue;
+    try { await bot.telegram.sendPhoto(id,photo.file_id,{caption,reply_markup:{inline_keyboard:[[{text:'✅ Approve',callback_data:`dep_approve:${req.id}`},{text:'❌ Reject',callback_data:`dep_reject:${req.id}`}]]}}); } catch(e){console.error('Notify admin failed',id,e.message);}
+  }
+  return ctx.reply('✅ Screenshot request submit ho gayi. Admin bank/UPI record verify karke decision lega. Approval ke baad hi balance credit hoga.');
+}
+async function showWalletBalance(ctx, channel) {
+  if (!channel?.id) return ctx.reply("Pehle channel select karein.");
+  const rows = await supabaseTable(`zyntra_wallet_ledger?select=amount&telegram_id=eq.${ctx.from.id}&channel_id=eq.${channel.id}`);
+  const balance = rows.reduce((sum, r) => sum + Number(r.amount || 0), 0);
+  return ctx.reply(`💰 Available Balance: ₹${balance.toFixed(2)}`);
+}
+async function showWalletHistory(ctx, channel) {
+  if (!channel?.id) return ctx.reply("Pehle channel select karein.");
+  const rows = await supabaseTable(`zyntra_wallet_ledger?select=created_at,entry_type,amount,note&telegram_id=eq.${ctx.from.id}&channel_id=eq.${channel.id}&order=created_at.desc&limit=20`);
+  if (!rows.length) return ctx.reply('📜 Wallet History abhi empty hai.');
+  const body = rows.map((r,i)=>`${i+1}. ${r.entry_type} ${Number(r.amount)>=0?'+':''}₹${Number(r.amount).toFixed(2)}\n${r.note||''}\n${new Date(r.created_at).toLocaleString('en-IN')}`).join('\n\n');
+  return ctx.reply(`📜 WALLET HISTORY\n\n${body}`);
+}
+bot.action(/^scanner_cfg:(\d+)$/, async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery('Owner only',{show_alert:true});
+  const channels = await loadOwnerChannels(); const channel = channels.find(c=>String(c.id)===ctx.match[1]);
+  if (!channel) return ctx.answerCbQuery('Channel not found',{show_alert:true});
+  setSession(ctx,{action:'scanner_upload_qr',channel});
+  await ctx.answerCbQuery();
+  return ctx.reply(`📢 ${channel.channel_name}\n\nAb UPI scanner QR image upload karein. Cancel: /cancel`);
+});
+bot.action(/^dep_approve:(\d+)$/, async ctx => {
+  try {
+    const rows=await supabaseTable(`zyntra_deposit_requests?select=*&id=eq.${ctx.match[1]}&limit=1`); const r=rows[0];
+    if(!r) return ctx.answerCbQuery('Request nahi mili',{show_alert:true});
+    if(!(await isChannelPaymentAdmin(ctx.from.id,r.channel_id))) return ctx.answerCbQuery('Is channel ke admin nahi hain',{show_alert:true});
+    if(r.status!=='pending') return ctx.answerCbQuery('Request already processed',{show_alert:true});
+    setSession(ctx,{action:'deposit_approve_confirm',request:r});
+    await ctx.answerCbQuery(); return ctx.reply(`Bank/UPI transaction verify karne ke baad exact CONFIRM ${r.id} bhejein. Amount ₹${Number(r.amount).toFixed(2)} hai. Cancel: /cancel`);
+  } catch(e){console.error(e);return ctx.answerCbQuery('Database error',{show_alert:true});}
+});
+bot.action(/^dep_reject:(\d+)$/, async ctx => {
+  try { const rows=await supabaseTable(`zyntra_deposit_requests?select=*&id=eq.${ctx.match[1]}&limit=1`); const r=rows[0]; if(!r)return ctx.answerCbQuery('Not found',{show_alert:true}); if(!(await isChannelPaymentAdmin(ctx.from.id,r.channel_id)))return ctx.answerCbQuery('Not authorized',{show_alert:true}); setSession(ctx,{action:'deposit_reject_reason',request:r}); await ctx.answerCbQuery(); return ctx.reply(`Request #${r.id} reject karne ka reason bhejein:`); } catch(e){console.error(e);return ctx.answerCbQuery('Error',{show_alert:true});}
+});
+// ---------------- END DEPOSIT MODULE ----------------
+
+
+bot.start(showMainMenu);
+bot.command("menu", showMainMenu);
+
+bot.command("cancel", async ctx => {
+  sessions.delete(String(ctx.from.id));
+
+  return ctx.reply(
+    "❌ Action cancel kar diya gaya.",
+    isOwner(ctx) ? ownerKeyboard() : userKeyboard()
+  );
+});
+
+bot.action("check_membership", async ctx => {
+  await ctx.answerCbQuery("Membership check ho rahi hai...");
+
+  try {
+    const channels = await getActiveChannels();
+    const joined = await getJoinedChannels(ctx, channels);
+    const adminChannels = await getAdminChannels(ctx.from.id);
+
+    const adminJoined = joined.filter(c =>
+      adminChannels.some(a => String(a.id) === String(c.id))
+    );
+
+    await showUserChannelPicker(
+      ctx,
+      channels,
+      adminJoined.length ? adminJoined : joined
+    );
+
+  } catch (e) {
+    console.error(e);
+    await ctx.reply("Membership check nahi ho saka. /start dobara karein.");
+  }
+});
+
+bot.action(/^select_owner_channel:(\d+)$/, async ctx => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  try {
+    const channels = await loadOwnerChannels();
+
+    const channel = channels.find(
+      c => String(c.id) === String(ctx.match[1])
+    );
+
+    if (!channel) {
+      return ctx.answerCbQuery(
+        "Channel available nahi hai.",
+        { show_alert: true }
+      );
+    }
+
+    await ctx.answerCbQuery("Channel selected");
+
+    return showChannelDashboard(ctx, channel, true);
+
+  } catch (e) {
+    console.error(e);
+    return ctx.answerCbQuery(
+      "Selection failed",
+      { show_alert: true }
+    );
+  }
+});
+
+bot.action(/^show_channel_admins:(\d+)$/, async ctx => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  const channels = await loadOwnerChannels();
+
+  const channel = channels.find(
+    c => String(c.id) === String(ctx.match[1])
+  );
+
+  if (!channel) {
+    return ctx.answerCbQuery(
+      "Channel not found",
+      { show_alert: true }
+    );
+  }
+
+  await ctx.answerCbQuery();
+
+  return showChannelAdmins(ctx, channel);
+});
+
+bot.action(/^remove_channel_admin:(\d+):(\d+)$/, async ctx => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  try {
+    const channelId = ctx.match[1];
+    const targetId = ctx.match[2];
+
+    if (targetId === OWNER_ID) {
+      return ctx.answerCbQuery(
+        "Owner ko remove nahi kiya ja sakta.",
+        { show_alert: true }
+      );
+    }
+
+    const result = await supabaseRpc("set_channel_admin", {
+      p_owner_telegram_id: OWNER_ID,
+      p_channel_id: channelId,
+      p_admin_telegram_id: targetId,
+      p_action: "remove"
+    });
+
+    if (!result?.ok) {
+      return ctx.answerCbQuery(
+        result?.message || result?.error || "Remove failed",
+        { show_alert: true }
+      );
+    }
+
+    await ctx.answerCbQuery("Admin removed");
+
+    const channel = (await loadOwnerChannels()).find(
+      c => String(c.id) === String(channelId)
+    );
+
+    if (channel) return showChannelAdmins(ctx, channel);
+
+    return ctx.reply("✅ Admin remove ho gaya.", ownerKeyboard());
+
+  } catch (e) {
+    console.error("Remove channel admin:", e);
+
+    return ctx.answerCbQuery(
+      "Admin remove nahi hua.",
+      { show_alert: true }
+    );
+  }
+});
+
+bot.action(/^add_channel_admin:(\d+)$/, async ctx => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  const channel = (await loadOwnerChannels()).find(
+    c => String(c.id) === String(ctx.match[1])
+  );
+
+  if (!channel) {
+    return ctx.answerCbQuery("Channel not found", { show_alert: true });
+  }
+
+  await ctx.answerCbQuery();
+
+  setSession(ctx, {
+    action: "admin_target",
+    channel
+  });
+
+  return ctx.reply(
+    "Naye admin ka Telegram numeric ID bhejein.\nFormat: 123456789 add\nCancel: /cancel"
+  );
+});
+
+bot.action(/^remove_channel:(\d+)$/, async ctx => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  try {
+    const id = ctx.match[1];
+
+    const channel = (await loadOwnerChannels()).find(
+      c => String(c.id) === String(id)
+    );
+
+    if (!channel) {
+      return ctx.answerCbQuery("Channel not found", { show_alert: true });
+    }
+
+    await ctx.answerCbQuery();
+
+    setSession(ctx, {
+      action: "confirm_channel_removal",
+      channel
+    });
+
+    return ctx.reply(
+      `⚠️ PERMANENT DELETE\n\nChannel: ${channel.channel_name}\n\nConfirm karne ke liye exactly bhejein:\nDELETE ${channel.channel_id}\n\nCancel: /cancel`
+    );
+
+  } catch (e) {
+    console.error(e);
+
+    return ctx.answerCbQuery(
+      "Channel select nahi ho saka.",
+      { show_alert: true }
+    );
+  }
+});
+
+bot.action(/^select_channel:(\d+)$/, async ctx => {
+  try {
+    const channels = await getActiveChannels();
+
+    const channel = channels.find(
+      c => String(c.id) === String(ctx.match[1])
+    );
+
+    if (!channel) {
+      return ctx.answerCbQuery(
+        "Channel available nahi hai.",
+        { show_alert: true }
+      );
+    }
+
+    const adminChannels = await getAdminChannels(ctx.from.id);
+
+    const isChannelAdmin = adminChannels.some(
+      c => String(c.id) === String(channel.id)
+    );
+
+    if (!isChannelAdmin) {
+      const member = await bot.telegram.getChatMember(
+        channel.channel_id,
+        ctx.from.id
+      );
+
+      if (
+        !(
+          ["creator", "administrator", "member"].includes(member.status) ||
+          (member.status === "restricted" && member.is_member)
+        )
+      ) {
+        await ctx.answerCbQuery(
+          "Pehle channel join karein.",
+          { show_alert: true }
+        );
+
+        return ctx.reply(
+          "Is channel ko join karne ke baad /start karein.",
+          channelJoinKeyboard([channel])
+        );
+      }
+    }
+
+    await ctx.answerCbQuery("Channel selected");
+
+    return showChannelDashboard(
+      ctx,
+      channel,
+      isChannelAdmin
+    );
+
+  } catch (e) {
+    console.error("Channel selection:", e);
+
+    return ctx.answerCbQuery(
+      "Selection failed",
+      { show_alert: true }
+    );
+  }
+});
+
+
+bot.on('photo', async ctx => {
+  const s=getSession(ctx);
+  if(!s) return;
+  if(s.action==='scanner_upload_qr' && isOwner(ctx)) {
+    const p=ctx.message.photo[ctx.message.photo.length-1];
+    setSession(ctx,{action:'scanner_account_name',channel:s.channel,qr_file_id:p.file_id});
+    return ctx.reply('Account holder ka exact name bhejein:');
+  }
+  if(s.action==='deposit_screenshot') {
+    try { return await createDepositRequest(ctx,s,ctx.message.photo[ctx.message.photo.length-1]); }
+    catch(e){console.error('Deposit screenshot:',e);return ctx.reply('❌ Screenshot process nahi ho saka. Dobara clear image bhejein.');}
+  }
+});
+
+bot.on("text", async ctx => {
+  const text = ctx.message.text.trim();
+
+  if (text.startsWith("/")) return;
+
+  const uid = String(ctx.from.id);
+  let session = getSession(ctx);
+
+  // A user can enter a deposit amount or send its screenshot without being an admin.
+  // Deposit review actions remain restricted to the owner / selected channel admins.
+  if (session?.action === "deposit_amount" && [
+    ...Object.values(BUTTONS.user), ...Object.values(BUTTONS.admin),
+    "👑 Owner Panel", "🛡️ Admin Panel"
+  ].map(cleanButton).includes(cleanButton(text))) {
+    sessions.set(uid, { action: "active_channel", channel: session.channel, admin: false });
+    session = getSession(ctx);
+  }
+
+  if (session) {
+    const adminSession = Boolean(session.admin) &&
+      ["admin_announcement", "admin_scanner"].includes(session.action);
+    const userDepositSession = ["deposit_amount", "deposit_screenshot"].includes(session.action);
+    const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason"].includes(session.action) &&
+      await isChannelPaymentAdmin(uid, session.request?.channel_id).catch(() => false);
+
+    if (!isOwner(ctx) && !adminSession && !userDepositSession && !authorizedDepositReview &&
+      session.action !== "active_channel" && session.action !== "user_channel_pick") {
+      sessions.delete(uid);
+      return ctx.reply("❌ Is action ki permission nahi hai. Menu se option dobara select karein.");
+    }
+
+    if(session.action==='scanner_account_name') {
+      if(text.length<2 || text.length>100) return ctx.reply('Valid account name bhejein.');
+      setSession(ctx,{...session,action:'scanner_upi_id',account_name:text});
+      return ctx.reply('UPI ID bhejein (example: name@bank):');
+    }
+    if(session.action==='scanner_upi_id') {
+      if(!/^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$/.test(text)) return ctx.reply('❌ Valid UPI ID bhejein.');
+      await saveScannerConfig(session.channel,{...session,upi_id:text}); sessions.delete(uid);
+      return ctx.reply(`✅ Scanner config save ho gaya.\nChannel: ${session.channel.channel_name}\nAccount: ${session.account_name}\nUPI: ${text}`,ownerKeyboard());
+    }
+    if(session.action==='deposit_amount') {
+      const amount=Number(text);
+      if(!Number.isFinite(amount)||amount<1||amount>100000||Math.round(amount*100)!==amount*100) return ctx.reply('❌ Valid amount enter karein. Minimum ₹1 hai.');
+      return sendDepositInstructions(ctx,session.channel,amount);
+    }
+    if(session.action==='deposit_approve_confirm') {
+      const r=session.request; if(text!==`CONFIRM ${r.id}`) return ctx.reply(`Exact bhejein: CONFIRM ${r.id}`);
+      const current=await supabaseTable(`zyntra_deposit_requests?select=*&id=eq.${r.id}&limit=1`);
+      if(!current[0]||current[0].status!=='pending') {sessions.delete(uid);return ctx.reply('Request already processed.');}
+      await supabaseRpc('zyntra_approve_deposit',{p_request_id:r.id,p_admin_telegram_id:uid}); sessions.delete(uid);
+      await bot.telegram.sendMessage(r.telegram_id,`✅ Aapka ₹${Number(r.amount).toFixed(2)} deposit approve ho gaya aur wallet mein credit kar diya gaya.`);
+      return ctx.reply('✅ Deposit approve aur wallet credit ho gaya. Bank record verify kiya hona chahiye.',isOwner(ctx)?ownerKeyboard():channelAdminKeyboard());
+    }
+    if(session.action==='deposit_reject_reason') {
+      const r=session.request; if(text.length<3) return ctx.reply('Rejection reason detail mein bhejein.');
+      await supabaseTable(`zyntra_deposit_requests?id=eq.${r.id}`,{method:'PATCH',body:{status:'rejected',rejection_reason:text.slice(0,500),reviewed_by:uid,reviewed_at:new Date().toISOString()}});
+      sessions.delete(uid); await bot.telegram.sendMessage(r.telegram_id,`❌ Aapka ₹${Number(r.amount).toFixed(2)} deposit reject hua.\nReason: ${text.slice(0,500)}`);
+      return ctx.reply('❌ Request reject kar di gayi.',isOwner(ctx)?ownerKeyboard():channelAdminKeyboard());
+    }
+
+    if (session.action === "confirm_channel_removal") {
+      const expected = `DELETE ${session.channel.channel_id}`;
+
+      if (text !== expected) {
+        return ctx.reply(
+          `❌ Confirmation match nahi hua.\nExactly bhejein: ${expected}\nCancel: /cancel`
+        );
+      }
+
+      try {
+        const result = await supabaseRpc(
+          "permanently_delete_bot_channel",
+          {
+            p_owner_telegram_id: OWNER_ID,
+            p_channel_db_id: session.channel.id
+          }
+        );
+
+        if (!(result?.ok || result?.success)) {
+          return ctx.reply(
+            result?.message ||
+            result?.error ||
+            "❌ Channel delete nahi hua.",
+            ownerKeyboard()
+          );
+        }
+
+        sessions.delete(uid);
+
+        return ctx.reply(
+          `🗑️ ${session.channel.channel_name} aur uske linked records permanently delete kar diye gaye.\n\nYe action undo nahi ho sakta.`,
+          ownerKeyboard()
+        );
+
+      } catch (e) {
+        console.error("Permanent channel removal:", e);
+
+        return ctx.reply(
+          "❌ Channel delete nahi ho saka. RPC signature aur Supabase logs check karein.",
+          ownerKeyboard()
+        );
+      }
+    }
+
+    if (session.action === "add_channel") {
+      return processAddChannel(ctx, text);
+    }
+
+    if (session.action === "pause_pick") {
+      const index = Number(text) - 1;
+
+      if (
+        !Number.isInteger(index) ||
+        index < 0 ||
+        index >= session.channels.length
+      ) {
+        return ctx.reply("❌ List se valid channel number bhejein.");
+      }
+
+      const channel = session.channels[index];
+
+      if (!channel.is_active) {
+        setSession(ctx, {
+          action: "resume_confirm",
+          channel
+        });
+
+        return ctx.reply(
+          `▶️ ${channel.channel_name} resume karna hai?\n\nConfirm ke liye RESUME bhejein. Cancel: /cancel`
+        );
+      }
+
+      setSession(ctx, {
+        action: "pause_reason",
+        channel
+      });
+
+      return ctx.reply(
+        `⏸️ ${channel.channel_name} ko pause karne ka reason bhejein. (Max 500 characters)`
+      );
+    }
+
+    if (session.action === "resume_confirm") {
+      if (text !== "RESUME") {
+        return ctx.reply(
+          "Resume confirm karne ke liye exactly RESUME bhejein. Cancel: /cancel"
+        );
+      }
+
+      try {
+        await supabaseTable(
+          `bot_channels?id=eq.${session.channel.id}`,
+          {
+            method: "PATCH",
+            body: {
+              is_active: true,
+              pause_reason: null,
+              pause_mode: null,
+              pause_buttons: []
+            }
+          }
+        );
+
+        sessions.delete(uid);
+
+        return ctx.reply(
+          `▶️ ${session.channel.channel_name} resume kar diya gaya. Normal access restore ho gaya.`,
+          ownerKeyboard()
+        );
+
+      } catch (e) {
+        console.error(e);
+        return ctx.reply(
+          "❌ Channel resume nahi ho saka. Database columns/permissions check karein."
+        );
+      }
+    }
+
+    if (session.action === "pause_reason") {
+      const reason = text.slice(0, 500);
+
+      if (!reason.trim()) {
+        return ctx.reply("Pause reason khaali nahi ho sakta.");
+      }
+
+      setSession(ctx, {
+        action: "pause_mode",
+        channel: session.channel,
+        reason
+      });
+
+      return ctx.reply(
+        "Pause mode select karein:\n\n1. All Buttons — User aur Admin dashboard ke sabhi feature buttons\n2. Specific Buttons — Sirf selected buttons\n\n1 ya 2 bhejein. Cancel: /cancel"
+      );
+    }
+
+    if (session.action === "pause_mode") {
+      if (!["1", "2"].includes(text)) {
+        return ctx.reply(
+          "Sirf 1 (All Buttons) ya 2 (Specific Buttons) bhejein."
+        );
+      }
+
+      if (text === "1") {
+        try {
+          await supabaseTable(
+            `bot_channels?id=eq.${session.channel.id}`,
+            {
+              method: "PATCH",
+              body: {
+                is_active: false,
+                pause_reason: session.reason,
+                pause_mode: "all",
+                pause_buttons: []
+              }
+            }
+          );
+
+          sessions.delete(uid);
+
+          return ctx.reply(
+            `⏸️ ${session.channel.channel_name} pause ho gaya.\nMode: All Buttons\nReason: ${session.reason}`,
+            ownerKeyboard()
+          );
+
+        } catch (e) {
+          console.error(e);
+          return ctx.reply(
+            "❌ Pause save nahi hua. Migration SQL run hua hai ya nahi check karein."
+          );
+        }
+      }
+
+      setSession(ctx, {
+        action: "pause_specific",
+        channel: session.channel,
+        reason: session.reason,
+        selected: []
+      });
+
+      const rows = PAUSABLE_BUTTONS.map((label, i) => [
+        Markup.button.callback(`☑️ ${label}`, `pause_toggle:${i}`)
+      ]);
+
+      rows.push([
+        Markup.button.callback(
+          "✅ Save Selected Buttons",
+          "pause_save"
+        )
+      ]);
+
+      return ctx.reply(
+        "Specific Buttons mode: jin buttons par pause reason dikhana hai unhe select karein. Selected buttons ke aage ☑️ rahega.",
+        Markup.inlineKeyboard(rows)
+      );
+    }
+
+    if (session.action === "pause_specific") {
+      return ctx.reply(
+        "Buttons ko inline list se select karein, phir Save Selected Buttons dabayein."
+      );
+    }
+
+    if (
+      ["admin_channel", "scanner_channel", "announcement_channel"].includes(session.action)
+    ) {
+      return processChannelChoice(ctx, session, text);
+    }
+
+    if (
+      session.action === "announcement_target" ||
+      session.action === "admin_announcement"
+    ) {
+      return processAnnouncement(ctx, session, text);
+    }
+
+    if (session.action === "admin_scanner") {
+      return processAssignment(
+        ctx,
+        { ...session, action: "scanner_target" },
+        text
+      );
+    }
+
+    if (
+      ["admin_target", "scanner_target"].includes(session.action)
+    ) {
+      return processAssignment(ctx, session, text);
+    }
+  }
+
+  const key = cleanButton(text);
+  const active =
+    session?.action === "active_channel" ? session : null;
+
+  /* Owner Panel Back button fix */
+  if (key === "Back to User Dashboard" && active?.channel) {
+    const fresh = await refreshChannel(active.channel.id)
+      .catch(() => active.channel);
+
+    return showChannelDashboard(
+      ctx,
+      fresh || active.channel,
+      true
+    );
+  }
+
+  /* Refresh channel pause settings before processing dashboard actions */
+  if (active?.channel) {
+    const fresh = await refreshChannel(active.channel.id)
+      .catch(() => active.channel);
+
+    if (fresh) {
+      active.channel = fresh;
+      sessions.set(uid, active);
+    }
+
+    const pauseMessage = pauseMessageFor(active, key);
+
+    if (pauseMessage) {
+      return ctx.reply(
+        pauseMessage,
+        active.admin ? channelAdminKeyboard() : userKeyboard()
+      );
+    }
+  }
+
+  // Shared wallet actions are available to users, channel admins and the owner
+  // within the currently selected channel; no channel is auto-switched here.
+  if (key === "Add Deposit") {
+    if (!active?.channel) return ctx.reply("Pehle apna channel select karein.");
+    setSession(ctx, { action: "deposit_amount", channel: active.channel });
+    return ctx.reply("💳 Kitna amount add karna hai?\n\nAmount enter karein (minimum ₹1).");
+  }
+  if (key === "Check Balance") return showWalletBalance(ctx, active?.channel);
+  if (key === "Wallet History") return showWalletHistory(ctx, active?.channel);
+
+  if (isOwner(ctx)) {
+    try {
+      if (key === "Owner Panel") {
+        return ctx.reply(
+          `👑 ${BOT_NAME}\n\nOwner Panel`,
+          ownerKeyboard()
+        );
+      }
+
+      if (key === "Admin Panel" && active?.channel) {
+        return ctx.reply(
+          `🛡️ ADMIN PANEL\n\nChannel: ${active.channel.channel_name}`,
+          channelAdminKeyboard()
+        );
+      }
+
+      if (
+        (key === "Back to Channel Dashboard" || key === "Channel Dashboard") &&
+        active?.channel
+      ) {
+        return showChannelDashboard(ctx, active.channel, true);
+      }
+
+      if (key === "Switch Channel") {
+        return showMainMenu(ctx);
+      }
+
+      if (key === "Add Channel") {
+        setSession(ctx, { action: "add_channel" });
+
+        return ctx.reply(
+          `➕ Channel ka @username ya Telegram Channel ID bhejein.\nBot ko pehle @${BOT_USERNAME} channel Admin banayein.\nCancel: /cancel`
+        );
+      }
+
+      if (key === "Manage Channels") {
+        return showManageChannels(ctx);
+      }
+
+      if (key === "Remove Channel") {
+        return chooseChannelForRemoval(ctx);
+      }
+
+      if (key === "Pause / Resume Channel") {
+        const channels = await loadOwnerChannels();
+
+        if (!channels.length) {
+          return ctx.reply("Pehle channel add karein.", ownerKeyboard());
+        }
+
+        setSession(ctx, {
+          action: "pause_pick",
+          channels
+        });
+
+        return ctx.reply(
+          "Pause ya Resume ke liye channel number bhejein:\n\n" +
+          channels.map((c, i) =>
+            `${i + 1}. ${c.channel_name} — ${c.is_active ? "Active" : "Paused"}`
+          ).join("\n") +
+          "\n\nCancel: /cancel"
+        );
+      }
+
+      if (key === "Manage Channel Admins") {
+        const channels = await loadOwnerChannels();
+
+        if (!channels.length) {
+          return ctx.reply("Pehle channel add karein.", ownerKeyboard());
+        }
+
+        return ctx.reply(
+          "🛡️ Kis channel ke admins dekhne hain?",
+          Markup.inlineKeyboard(
+            channels.map(c => [
+              Markup.button.callback(
+                `📢 ${c.channel_name}`,
+                `show_channel_admins:${c.id}`
+              )
+            ])
+          )
+        );
+      }
+
+      if (key === "Manage Scanners") {
+        return startScannerConfig(ctx);
+      }
+
+      if (key === "Announcement") {
+        return startAnnouncement(ctx);
+      }
+
+      if (key === "Bot Status") {
+        const me = await bot.telegram.getMe();
+        const wh = await bot.telegram.getWebhookInfo();
+
+        return ctx.reply(
+          `🤖 ${BOT_NAME} STATUS\n\nUsername: @${me.username}\nWebhook: ${wh.url ? "Active" : "Inactive"}\nPending Updates: ${wh.pending_update_count || 0}`,
+          ownerKeyboard()
+        );
+      }
+
+      if (
+        Object.values(BUTTONS.owner)
+          .map(cleanButton)
+          .includes(key)
+      ) {
+        return ctx.reply(
+          "ℹ️ Ye module abhi active nahi hai. Is build mein sirf verified features enable hain.",
+          ownerKeyboard()
+        );
+      }
+
+    } catch (e) {
+      console.error(e);
+
+      return ctx.reply(
+        "❌ Request complete nahi ho saki.",
+        ownerKeyboard()
+      );
+    }
+
+  } else {
+    if (key === "Switch Channel") {
+      return showMainMenu(ctx);
+    }
+
+    if (active?.admin) {
+      if (key === "Admin Panel") {
+        return ctx.reply(
+          `🛡️ ADMIN PANEL\n\nChannel: ${active.channel.channel_name}`,
+          channelAdminKeyboard()
+        );
+      }
+
+      if (
+        key === "Channel Dashboard" ||
+        key === "Back to Channel Dashboard"
+      ) {
+        return showChannelDashboard(
+          ctx,
+          active.channel,
+          true
+        );
+      }
+
+      if (key === "Announcement") {
+        setSession(ctx, {
+          action: "admin_announcement",
+          channel: active.channel,
+          admin: true
+        });
+
+        return ctx.reply(
+          "Announcement message bhejein. Cancel: /cancel"
+        );
+      }
+
+      if (key === "Manage Scanners") {
+        setSession(ctx, {
+          action: "admin_scanner",
+          channel: active.channel,
+          admin: true
+        });
+
+        return ctx.reply(
+          "Scanner Telegram ID aur action bhejein. Format: 123456789 add / remove"
+        );
+      }
+
+      if (
+        key === "User Management" ||
+        key === "Channel Reports"
+      ) {
+        return ctx.reply(
+          "ℹ️ Is module ka secure backend workflow abhi enable nahi hai.",
+          channelAdminKeyboard()
+        );
+      }
+    }
+
+    if (key === "Register Now") {
+      return ctx.reply(
+        "📝 Registration filhaal OFF hai.",
+        active?.admin ? channelAdminKeyboard() : userKeyboard()
+      );
+    }
+
+    if (key === "Add Votes") {
+      return ctx.reply(
+        "ℹ️ Paid Votes aur betting features disabled hain.",
+        active?.admin ? channelAdminKeyboard() : userKeyboard()
+      );
+    }
+
+    if (
+      Object.values(BUTTONS.user)
+        .map(cleanButton)
+        .includes(key)
+    ) {
+      return ctx.reply(
+        "ℹ️ Ye user module abhi enabled nahi hai.",
+        active?.admin ? channelAdminKeyboard() : userKeyboard()
+      );
+    }
+  }
+
+  return ctx.reply(
+    "Menu se option select karein.",
+    isOwner(ctx) ? ownerKeyboard() : userKeyboard()
+  );
+});
+
+/* Specific pause buttons toggle */
+bot.action(/^pause_toggle:(\d+)$/, async ctx => {
+  const s = getSession(ctx);
+
+  if (!isOwner(ctx) || s?.action !== "pause_specific") {
+    return ctx.answerCbQuery(
+      "Owner only / session expired.",
+      { show_alert: true }
+    );
+  }
+
+  const i = Number(ctx.match[1]);
+
+  if (!Number.isInteger(i) || i < 0 || i >= PAUSABLE_BUTTONS.length) {
+    return ctx.answerCbQuery("Invalid button", { show_alert: true });
+  }
+
+  const selected = new Set(s.selected || []);
+
+  if (selected.has(PAUSABLE_BUTTONS[i])) {
+    selected.delete(PAUSABLE_BUTTONS[i]);
+  } else {
+    selected.add(PAUSABLE_BUTTONS[i]);
+  }
+
+  s.selected = [...selected];
+  sessions.set(String(ctx.from.id), s);
+
+  const rows = PAUSABLE_BUTTONS.map((label, index) => [
+    Markup.button.callback(
+      `${selected.has(label) ? "☑️" : "⬜"} ${label}`,
+      `pause_toggle:${index}`
+    )
+  ]);
+
+  rows.push([
+    Markup.button.callback(
+      "✅ Save Selected Buttons",
+      "pause_save"
+    )
+  ]);
+
+  await ctx.answerCbQuery(
+    selected.has(PAUSABLE_BUTTONS[i]) ? "Selected" : "Unselected"
+  );
+
+  return ctx.editMessageReplyMarkup(
+    Markup.inlineKeyboard(rows).reply_markup
+  );
+});
+
+bot.action("pause_save", async ctx => {
+  const s = getSession(ctx);
+
+  if (!isOwner(ctx) || s?.action !== "pause_specific") {
+    return ctx.answerCbQuery("Session expired.", { show_alert: true });
+  }
+
+  if (!s.selected?.length) {
+    return ctx.answerCbQuery(
+      "Kam se kam ek button select karein.",
+      { show_alert: true }
+    );
+  }
+
+  try {
+    await supabaseTable(
+      `bot_channels?id=eq.${s.channel.id}`,
+      {
+        method: "PATCH",
+        body: {
+          is_active: false,
+          pause_reason: s.reason,
+          pause_mode: "specific",
+          pause_buttons: s.selected
+        }
+      }
+    );
+
+    sessions.delete(String(ctx.from.id));
+
+    await ctx.answerCbQuery("Pause settings saved");
+
+    return ctx.reply(
+      `⏸️ ${s.channel.channel_name} pause ho gaya.\nMode: Specific Buttons\nSelected: ${s.selected.join(", ")}\nReason: ${s.reason}`,
+      ownerKeyboard()
+    );
+
+  } catch (e) {
+    console.error(e);
+
+    return ctx.answerCbQuery(
+      "Save failed. Migration SQL check karein.",
+      { show_alert: true }
+    );
+  }
+});
+
+/* Dedicated error handler */
+bot.catch((error, ctx) => {
+  console.error("Telegram update error:", error);
+
+  if (ctx?.chat) {
+    ctx.reply(
+      "Technical dikkat aa gayi. Dobara try karein."
+    ).catch(() => {});
+  }
+});
+
+app.get("/", (_req, res) => {
+  res.json({
+    ok: true,
+    name: BOT_NAME,
+    username: "@" + BOT_USERNAME,
+    service: "Multi-Channel Bot",
+    mode: "Webhook"
+  });
+});
+
+app.get("/health", (_req, res) => {
+  res.json({
+    ok: true,
+    name: BOT_NAME,
+    mode: "webhook"
+  });
+});
+
+app.use(
+  bot.webhookCallback(
+    "/telegram/webhook",
+    { secretToken: WEBHOOK_SECRET }
+  )
+);
+
+const server = app.listen(PORT, async () => {
+  console.log(`${BOT_NAME} running on port ${PORT}`);
+
+  try {
+    botInfo = await bot.telegram.getMe();
+
+    if (botInfo.username !== BOT_USERNAME) {
+      throw new Error(`Username mismatch: @${botInfo.username}`);
+    }
+
+    await bot.telegram.setWebhook(
+      `${APP_URL}/telegram/webhook`,
+      {
+        secret_token: WEBHOOK_SECRET,
+        allowed_updates: [
+          "message",
+          "callback_query",
+          "chat_member",
+          "my_chat_member"
+        ]
+      }
+    );
+
+    console.log(`Webhook active: @${botInfo.username}`);
+
+  } catch (e) {
+    console.error("Startup error:", e.message);
+
+    server.close(() => process.exit(1));
+  }
+});
+
+process.on("SIGTERM", () => {
+  server.close(() => console.log(`${BOT_NAME} stopped`));
+});
