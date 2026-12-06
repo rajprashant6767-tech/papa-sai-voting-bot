@@ -402,7 +402,30 @@ async function getAnnouncementStats(id) {
 }
 
 const DEFAULT_ANNOUNCEMENT_EMOJIS = ["👍", "❤️", "😂", "🔥"];
-const EMOJI_CHOICES = ["👍","❤️","😂","🔥","😍","🥰","👏","🎉","😢","😡","🤔","🤯","🙏","💯","⭐","🏆","🚀","💎","⚡","🌹","😎","🤩","🥳","👌","💪","☀️","🌈","👀","💖","💔","🫡","🙌"];
+
+async function getAnnouncementEmojiSettings(channel = null) {
+  const filter = channel
+    ? `scope=eq.channel&channel_id=eq.${encodeURIComponent(channel.id)}`
+    : "scope=eq.global&channel_id=is.null";
+  const rows = await supabaseTable(`zyntra_announcement_emoji_settings?select=*&${filter}&limit=1`);
+  return rows?.[0] || { scope: channel ? "channel" : "global", channel_id: channel?.id ?? null, reaction_emojis: DEFAULT_ANNOUNCEMENT_EMOJIS };
+}
+
+async function saveAnnouncementEmojiSettings(channel, emojis) {
+  const scope = channel ? "channel" : "global";
+  const channelId = channel?.id ?? null;
+  const existing = await getAnnouncementEmojiSettings(channel);
+  if (existing.id) {
+    await supabaseTable(`zyntra_announcement_emoji_settings?id=eq.${existing.id}`, {
+      method: "PATCH", body: { reaction_emojis: emojis, updated_at: new Date().toISOString() }
+    });
+  } else {
+    await supabaseTable("zyntra_announcement_emoji_settings", {
+      method: "POST", body: [{ scope, channel_id: channelId, reaction_emojis: emojis }]
+    });
+  }
+  return emojis;
+}
 
 async function getAnnouncement(id) {
   const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=*`);
@@ -849,15 +872,19 @@ async function ensureAnnouncementManager(ctx, announcement) {
   return true;
 }
 
-async function showEmojiEditor(ctx, id) {
-  const a = await getAnnouncement(id);
-  if (!await ensureAnnouncementManager(ctx, a)) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
-  const selected = Array.isArray(a.reaction_emojis) && a.reaction_emojis.length ? a.reaction_emojis : DEFAULT_ANNOUNCEMENT_EMOJIS;
-  const rows = [];
-  for (let i = 0; i < EMOJI_CHOICES.length; i += 6) rows.push(EMOJI_CHOICES.slice(i, i + 6).map((emoji, j) => Markup.button.callback(`${selected.includes(emoji) ? "✅" : "➕"}${emoji}`, `ann_emoji_toggle:${id}:${i+j}`)));
-  rows.push([Markup.button.callback("➕ Add custom emoji", `ann_emoji_remove:${id}`)]);
-  rows.push([Markup.button.callback("⬅️ Back", "ann_manage:emoji")]);
-  return ctx.reply(`😀 Post #${id} ke reaction emojis select karein. ✅ = already added. Maximum 8 emojis.`, Markup.inlineKeyboard(rows));
+async function showEmojiEditor(ctx, channel = null) {
+  const settings = await getAnnouncementEmojiSettings(channel);
+  const emojis = Array.isArray(settings.reaction_emojis) && settings.reaction_emojis.length
+    ? settings.reaction_emojis : DEFAULT_ANNOUNCEMENT_EMOJIS;
+  const rows = [
+    [Markup.button.callback("➕ Add Emoji", "ann_emoji_add")],
+    [Markup.button.callback("➖ Remove Emoji", "ann_emoji_remove")],
+    [Markup.button.callback("⬅️ Back", "ann_manage:back")]
+  ];
+  return ctx.reply(
+    `😀 FUTURE POST REACTION EMOJIS\n\nCurrent: ${emojis.join("  ")}\n\nYe settings aage ke sabhi ${channel ? "is channel ke" : "global"} announcements par apply hongi. Add ya Remove dabakar apna emoji khud bhejein.`,
+    Markup.inlineKeyboard(rows)
+  );
 }
 
 async function updateAnnouncementText(id, text) {
@@ -878,9 +905,34 @@ async function deleteAnnouncementEverywhere(id) {
     try { await bot.telegram.deleteMessage(item.chat_id, Number(item.message_id)); deleted++; }
     catch (e) { failed++; }
   }
-  // Related comments, reactions and deliveries are removed by ON DELETE CASCADE.
+  // Explicitly remove every related record before deleting the announcement row.
+  await supabaseTable(`zyntra_announcement_comments?announcement_id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" });
+  await supabaseTable(`zyntra_announcement_reactions?announcement_id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" });
+  await supabaseTable(`zyntra_announcement_deliveries?announcement_id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" });
   await supabaseTable(`zyntra_announcements?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" });
   return { deleted, failed };
+}
+
+let announcementDeleteSweepRunning = false;
+async function processDueAnnouncementDeletions() {
+  if (announcementDeleteSweepRunning) return;
+  announcementDeleteSweepRunning = true;
+  try {
+    const now = encodeURIComponent(new Date().toISOString());
+    const due = await supabaseTable(`zyntra_announcements?select=id&and=(auto_delete_at.not.is.null,auto_delete_at.lte.${now})&order=auto_delete_at.asc&limit=20`);
+    for (const row of due || []) {
+      try {
+        const result = await deleteAnnouncementEverywhere(row.id);
+        console.log(`Auto-deleted announcement #${row.id}: Telegram deleted=${result.deleted}, failed=${result.failed}`);
+      } catch (error) {
+        console.error(`Auto-delete failed for announcement #${row.id}:`, error?.message || error);
+      }
+    }
+  } catch (error) {
+    console.error("Announcement auto-delete sweep:", error?.message || error);
+  } finally {
+    announcementDeleteSweepRunning = false;
+  }
 }
 
 async function publishAnnouncement(ctx, text, channel = null) {
@@ -895,7 +947,8 @@ async function publishAnnouncement(ctx, text, channel = null) {
       scope: ownerGlobal ? "global" : "channel",
       channel_id: channel?.id ?? null,
       channel_name: channel?.channel_name ?? null,
-      message_text: text
+      message_text: text,
+      reaction_emojis: (await getAnnouncementEmojiSettings(channel))?.reaction_emojis || DEFAULT_ANNOUNCEMENT_EMOJIS
     }]
   });
   const announcement = rows?.[0];
@@ -945,6 +998,11 @@ async function processAnnouncementComment(ctx, session, text) {
     body: [{ announcement_id: id, telegram_id: String(ctx.from.id), comment_text: text }]
   });
   sessions.delete(String(ctx.from.id));
+  // Keep the private chat tidy: remove the user's temporary comment text and the bot prompt.
+  await ctx.deleteMessage().catch(() => {});
+  if (session.promptMessageId) {
+    await bot.telegram.deleteMessage(ctx.chat.id, Number(session.promptMessageId)).catch(() => {});
+  }
   await refreshAnnouncementMessages(id);
 
   const view = await buildAnnouncementCommentsView(ctx, id);
@@ -956,9 +1014,8 @@ async function processAnnouncementComment(ctx, session, text) {
       view.body,
       { parse_mode: "HTML", ...view.markup }
     ).catch(e => console.error("Discussion thread update:", e?.description || e?.message || e));
-    return ctx.reply("✅ Comment add ho gaya.");
+    return;
   }
-  await ctx.reply("✅ Comment add ho gaya.");
   return showAnnouncementComments(ctx, id);
 }
 
@@ -1492,10 +1549,11 @@ bot.action(/^ann_manage:(create|emoji|edit|delete|back)$/, async ctx => {
     setSession(ctx, { action: channel ? "admin_announcement" : "announcement_global", channel, admin: Boolean(channel) });
     return ctx.reply("📣 Announcement message bhejein. Create ka existing format same rahega. Cancel: /cancel");
   }
+  if (action === "emoji") return showEmojiEditor(ctx, channel);
   return listManagedAnnouncements(ctx, action, channel);
 });
 
-bot.action(/^ann_pick:(edit|emoji|delete):(\d+)$/, async ctx => {
+bot.action(/^ann_pick:(edit|delete):(\d+)$/, async ctx => {
   const mode = ctx.match[1], id = Number(ctx.match[2]);
   const a = await getAnnouncement(id);
   if (!a) return ctx.answerCbQuery("Post nahi mila.", { show_alert: true });
@@ -1507,42 +1565,49 @@ bot.action(/^ann_pick:(edit|emoji|delete):(\d+)$/, async ctx => {
     setSession(ctx, { action: "announcement_edit_text", announcementId: id, channel: session.channel, admin: session.admin });
     return ctx.reply(`✏️ Post #${id} ka corrected message bhejein. Cancel: /cancel\n\nCurrent post:\n${a.message_text}`);
   }
-  if (mode === "emoji") return showEmojiEditor(ctx, id);
-  return ctx.reply(`⚠️ Kya aap post #${id} ko sabhi users ke chats se delete karna chahte hain? Iske comments aur reactions ka data bhi delete hoga.`, Markup.inlineKeyboard([[Markup.button.callback("🗑️ Confirm Delete", `ann_delete_confirm:${id}`)], [Markup.button.callback("Cancel", "ann_manage:back")]]));
+  return ctx.reply(`🗑️ Post #${id} — Delete option select karein:`, Markup.inlineKeyboard([
+    [Markup.button.callback("1. Permanent Delete Now", `ann_delete_mode:permanent:${id}`)],
+    [Markup.button.callback("2. Automatic Delete Timer", `ann_delete_mode:auto:${id}`)],
+    [Markup.button.callback("Cancel", "ann_manage:back")]
+  ]));
 });
 
-bot.action(/^ann_emoji_toggle:(\d+):(\d+)$/, async ctx => {
-  const id = Number(ctx.match[1]), index = Number(ctx.match[2]), emoji = EMOJI_CHOICES[index];
-  const a = await getAnnouncement(id); const session = getSession(ctx) || {};
-  const allowed = isOwner(ctx) ? a?.scope === "global" : Boolean(session.admin && session.channel && a?.scope === "channel" && Number(a.channel_id) === Number(session.channel.id));
-  if (!allowed || !emoji) return ctx.answerCbQuery("Permission/emoji error", { show_alert: true });
-  let selected = Array.isArray(a.reaction_emojis) && a.reaction_emojis.length ? [...a.reaction_emojis] : [...DEFAULT_ANNOUNCEMENT_EMOJIS];
-  if (selected.includes(emoji)) selected = selected.filter(x => x !== emoji);
-  else if (selected.length < 8) selected.push(emoji);
-  else return ctx.answerCbQuery("Maximum 8 emojis.", { show_alert: true });
-  if (!selected.length) return ctx.answerCbQuery("Kam se kam ek emoji rehna chahiye.", { show_alert: true });
-  await supabaseTable(`zyntra_announcements?id=eq.${id}`, { method: "PATCH", body: { reaction_emojis: selected } });
-  await refreshAnnouncementMessages(id);
-  await ctx.answerCbQuery("Emoji options update ho gaye.");
-  return showEmojiEditor(ctx, id);
-});
-
-bot.action(/^ann_emoji_remove:(\d+)$/, async ctx => {
-  const id = Number(ctx.match[1]); const a = await getAnnouncement(id); const session = getSession(ctx) || {};
-  const allowed = isOwner(ctx) ? a?.scope === "global" : Boolean(session.admin && session.channel && a?.scope === "channel" && Number(a.channel_id) === Number(session.channel.id));
-  if (!allowed) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
-  setSession(ctx, { action: "announcement_add_emoji", announcementId: id, channel: session.channel, admin: session.admin });
+bot.action("ann_emoji_add", async ctx => {
+  const session = getSession(ctx) || {};
+  const channel = isOwner(ctx) ? null : session.channel;
+  if (!isOwner(ctx) && (!session.admin || !channel)) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
+  setSession(ctx, { action: "announcement_add_emoji_global", channel, admin: Boolean(channel) });
   await ctx.answerCbQuery();
-  return ctx.reply("➕ Add karne ke liye ek emoji bhejein. Existing emojis remove karne ke liye unke ✅ button ko dabayein. Cancel: /cancel");
+  return ctx.reply("➕ Add karne wala ek emoji bhejein. Cancel: /cancel");
 });
 
-bot.action(/^ann_delete_confirm:(\d+)$/, async ctx => {
-  const id = Number(ctx.match[1]); const a = await getAnnouncement(id); const session = getSession(ctx) || {};
-  const allowed = isOwner(ctx) ? a?.scope === "global" : Boolean(session.admin && session.channel && a?.scope === "channel" && Number(a.channel_id) === Number(session.channel.id));
-  if (!allowed) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
-  await ctx.answerCbQuery("Deleting...");
-  const result = await deleteAnnouncementEverywhere(id);
-  return ctx.reply(`🗑️ Post #${id} database se delete kar diya.\nTelegram messages deleted: ${result.deleted}\nMessages not deleted: ${result.failed}\nNote: Telegram 48 ghante se purane messages delete karne nahi deta.`);
+bot.action("ann_emoji_remove", async ctx => {
+  const session = getSession(ctx) || {};
+  const channel = isOwner(ctx) ? null : session.channel;
+  if (!isOwner(ctx) && (!session.admin || !channel)) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
+  setSession(ctx, { action: "announcement_remove_emoji_global", channel, admin: Boolean(channel) });
+  await ctx.answerCbQuery();
+  return ctx.reply("➖ Jo emoji hatana hai, wahi ek emoji bhejein. Cancel: /cancel");
+});
+
+async function canManageAnnouncement(ctx, announcement) {
+  const session = getSession(ctx) || {};
+  return isOwner(ctx)
+    ? announcement?.scope === "global"
+    : Boolean(session.admin && session.channel && announcement?.scope === "channel" && Number(announcement.channel_id) === Number(session.channel.id));
+}
+
+bot.action(/^ann_delete_mode:(permanent|auto):(\d+)$/, async ctx => {
+  const mode = ctx.match[1], id = Number(ctx.match[2]);
+  const announcement = await getAnnouncement(id);
+  if (!await canManageAnnouncement(ctx, announcement)) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
+  await ctx.answerCbQuery();
+  if (mode === "permanent") {
+    const result = await deleteAnnouncementEverywhere(id);
+    return ctx.reply(`🗑️ Post #${id} ka database data permanently delete kar diya.\nTelegram copies deleted: ${result.deleted}\nTelegram copies not deleted: ${result.failed}\n\nNote: Telegram ki official API 48 ghante se purane messages ko delete karne ki permission nahi deti; is limit ko bot remove nahi kar sakta.`);
+  }
+  setSession(ctx, { action: "announcement_auto_delete_hours", announcementId: id, channel: getSession(ctx)?.channel || null, admin: Boolean(getSession(ctx)?.admin) });
+  return ctx.reply("⏱️ Kitne ghante baad post aur uska database data permanently delete karna hai?\nExample: 2\nMaximum: 47 hours (Telegram ki message deletion limit ke karan).\nCancel: /cancel");
 });
 
 bot.action(/^ann_react:(\d+):(e\d+|like|heart|laugh|fire)$/, async ctx => {
@@ -1594,13 +1659,15 @@ bot.action(/^ann_comment:(\d+)$/, async ctx => {
     if (!known?.length) return ctx.answerCbQuery("Pehle bot start karein.", { show_alert: true });
   }
   await ctx.answerCbQuery();
+  const prompt = await ctx.reply("💬 Apna comment bhejein.");
   setSession(ctx, {
     action: "announcement_comment",
     announcementId: id,
     threadChatId: ctx.callbackQuery.message?.chat?.id,
-    threadMessageId: ctx.callbackQuery.message?.message_id
+    threadMessageId: ctx.callbackQuery.message?.message_id,
+    promptMessageId: prompt.message_id
   });
-  return ctx.reply("✍️ Apna comment type karke bhejein. Comment isi shared discussion mein add hoga. Cancel: /cancel");
+  return;
 });
 
 bot.action("check_membership", async ctx => {
@@ -1892,7 +1959,7 @@ bot.on("text", async ctx => {
 
   if (session) {
     const adminSession = Boolean(session.admin) &&
-      ["admin_announcement", "admin_scanner"].includes(session.action);
+      ["admin_announcement", "admin_scanner", "announcement_add_emoji_global", "announcement_remove_emoji_global"].includes(session.action);
     const userDepositSession = ["deposit_amount", "deposit_screenshot"].includes(session.action);
     const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason"].includes(session.action) &&
       await isChannelPaymentAdmin(uid, session.request?.channel_id).catch(() => false);
@@ -2146,6 +2213,24 @@ bot.on("text", async ctx => {
       if (session.action === "announcement_global" && !isOwner(ctx)) return ctx.reply("Owner only.");
       return processAnnouncement(ctx, session, text);
     }
+    if (session.action === "announcement_auto_delete_hours") {
+      const hours = Number(text.trim());
+      if (!Number.isInteger(hours) || hours < 1 || hours > 47) {
+        return ctx.reply("1 se 47 ke beech poore hours bhejein. Cancel: /cancel");
+      }
+      const announcement = await getAnnouncement(session.announcementId);
+      if (!await canManageAnnouncement(ctx, announcement)) {
+        sessions.delete(String(ctx.from.id));
+        return ctx.reply("Permission nahi hai ya post available nahi hai.");
+      }
+      const deleteAt = new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
+      await supabaseTable(`zyntra_announcements?id=eq.${session.announcementId}`, {
+        method: "PATCH", body: { auto_delete_at: deleteAt }
+      });
+      sessions.delete(String(ctx.from.id));
+      return ctx.reply(`⏱️ Automatic deletion set ho gaya.\nPost #${session.announcementId} ${hours} hour(s) baad database se permanently delete hoga aur bot Telegram copies ko bhi delete karne ki koshish karega.`);
+    }
+
     if (session.action === "announcement_edit_text") {
       sessions.delete(String(ctx.from.id));
       const a = await getAnnouncement(session.announcementId);
@@ -2153,17 +2238,24 @@ bot.on("text", async ctx => {
       const result = await updateAnnouncementText(session.announcementId, text);
       return ctx.reply(`✅ Post #${session.announcementId} edit ho gaya.\nUpdated: ${result.updated}\nFailed: ${result.failed}`);
     }
-    if (session.action === "announcement_add_emoji") {
+    if (["announcement_add_emoji_global", "announcement_remove_emoji_global"].includes(session.action)) {
       sessions.delete(String(ctx.from.id));
-      const a = await getAnnouncement(session.announcementId);
-      if (!await ensureAnnouncementManager(ctx, a)) return ctx.reply("Permission nahi hai.");
-      const emoji = [...text.trim()][0];
-      if (!emoji) return ctx.reply("Valid emoji bhejein.");
-      const current = Array.isArray(a.reaction_emojis) && a.reaction_emojis.length ? a.reaction_emojis : DEFAULT_ANNOUNCEMENT_EMOJIS;
-      if (current.length >= 8) return ctx.reply("Maximum 8 reaction emojis allowed hain.");
-      if (!current.includes(emoji)) await supabaseTable(`zyntra_announcements?id=eq.${session.announcementId}`, { method: "PATCH", body: { reaction_emojis: [...current, emoji] } });
-      await refreshAnnouncementMessages(session.announcementId);
-      return ctx.reply("✅ Emoji add ho gaya.");
+      const channel = isOwner(ctx) ? null : session.channel;
+      if (!isOwner(ctx) && (!session.admin || !channel)) return ctx.reply("Permission nahi hai.");
+      const emoji = text.trim();
+      if (!emoji || emoji.length > 32 || /\s/.test(emoji)) return ctx.reply("Ek valid emoji bhejein.");
+      const currentSettings = await getAnnouncementEmojiSettings(channel);
+      const current = Array.isArray(currentSettings.reaction_emojis) ? [...currentSettings.reaction_emojis] : [...DEFAULT_ANNOUNCEMENT_EMOJIS];
+      if (session.action === "announcement_add_emoji_global") {
+        if (current.includes(emoji)) return ctx.reply("Ye emoji pehle se added hai.", announcementManagerKeyboard());
+        if (current.length >= 8) return ctx.reply("Maximum 8 reaction emojis allowed hain.", announcementManagerKeyboard());
+        await saveAnnouncementEmojiSettings(channel, [...current, emoji]);
+        return ctx.reply(`✅ ${emoji} aage ke announcements ke liye add ho gaya.`, announcementManagerKeyboard());
+      }
+      if (!current.includes(emoji)) return ctx.reply("Ye emoji current list mein nahi hai.", announcementManagerKeyboard());
+      if (current.length <= 1) return ctx.reply("Kam se kam ek reaction emoji rehna zaroori hai.", announcementManagerKeyboard());
+      await saveAnnouncementEmojiSettings(channel, current.filter(item => item !== emoji));
+      return ctx.reply(`✅ ${emoji} aage ke announcements se remove ho gaya.`, announcementManagerKeyboard());
     }
     if (session.action === "announcement_comment") return processAnnouncementComment(ctx, session, text);
 
@@ -2599,6 +2691,9 @@ const server = app.listen(PORT, async () => {
     );
 
     console.log(`Webhook active: @${botInfo.username}`);
+    await processDueAnnouncementDeletions();
+    const announcementDeleteTimer = setInterval(processDueAnnouncementDeletions, 60 * 1000);
+    announcementDeleteTimer.unref?.();
 
   } catch (e) {
     console.error("Startup error:", e.message);
