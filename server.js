@@ -245,8 +245,7 @@ function channelAdminKeyboard() {
   return Markup.keyboard([
     [b.channel, b.switchChannel],
     [b.users, b.reports],
-    [b.announcement, b.scanners],
-    ["↩️ Back to User Dashboard"]
+    [b.announcement]
   ]).resize();
 }
 
@@ -361,6 +360,46 @@ async function showUserChannelPicker(ctx, channels, joined = []) {
   );
 }
 
+async function rememberBotUser(ctx) {
+  const id = String(ctx.from.id);
+  await supabaseTable("zyntra_bot_users?on_conflict=telegram_id", {
+    method: "POST",
+    prefer: "resolution=merge-duplicates,return=minimal",
+    body: [{
+      telegram_id: id,
+      username: ctx.from.username || null,
+      display_name: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ") || null,
+      updated_at: new Date().toISOString()
+    }]
+  });
+}
+
+async function rememberUserChannel(ctx, channel) {
+  await rememberBotUser(ctx);
+  await supabaseTable("zyntra_user_channels?on_conflict=telegram_id,channel_id", {
+    method: "POST",
+    prefer: "resolution=merge-duplicates,return=minimal",
+    body: [{ telegram_id: String(ctx.from.id), channel_id: channel.id, updated_at: new Date().toISOString() }]
+  });
+}
+
+async function getAnnouncementRecipients(channelId = null) {
+  const path = channelId == null
+    ? "zyntra_bot_users?select=telegram_id"
+    : `zyntra_user_channels?select=telegram_id&channel_id=eq.${encodeURIComponent(channelId)}`;
+  const rows = await supabaseTable(path);
+  return [...new Set((rows || []).map(x => String(x.telegram_id)).filter(Boolean))];
+}
+
+function announcementMarkup(id) {
+  return Markup.inlineKeyboard([[
+    Markup.button.callback("👍", `ann_react:${id}:like`),
+    Markup.button.callback("❤️", `ann_react:${id}:heart`),
+    Markup.button.callback("😂", `ann_react:${id}:laugh`),
+    Markup.button.callback("🔥", `ann_react:${id}:fire`)
+  ], [Markup.button.callback("💬 Comment", `ann_comment:${id}`)]]);
+}
+
 async function showChannelDashboard(ctx, channel, admin = false) {
   const ownerUser = isOwner(ctx);
   const adminUser = ownerUser || admin;
@@ -370,6 +409,7 @@ async function showChannelDashboard(ctx, channel, admin = false) {
     channel,
     admin: adminUser
   });
+  await rememberUserChannel(ctx, channel).catch(e => console.error("Remember user/channel:", e));
 
   const statusLine = channel.is_active
     ? ""
@@ -393,6 +433,7 @@ async function loadOwnerChannels() {
 
 async function showMainMenu(ctx) {
   sessions.delete(String(ctx.from.id));
+  await rememberBotUser(ctx).catch(e => console.error("Remember bot user:", e));
 
   try {
     if (isOwner(ctx)) {
@@ -690,33 +731,69 @@ async function processChannelChoice(ctx, session, text) {
 }
 
 async function startAnnouncement(ctx) {
-  return chooseChannel(
-    ctx,
-    "announcement_channel",
-    "📣 Kis channel par announcement bhejna hai?"
+  setSession(ctx, { action: "announcement_global" });
+  return ctx.reply("📣 Sabhi registered bot users ke liye announcement text bhejein. Cancel: /cancel");
+}
+
+async function publishAnnouncement(ctx, text, channel = null) {
+  const ownerGlobal = !channel;
+  const recipients = await getAnnouncementRecipients(channel?.id ?? null);
+  if (!recipients.length) return ctx.reply("⚠️ Is audience mein abhi koi registered bot user nahi mila.");
+
+  const rows = await supabaseTable("zyntra_announcements", {
+    method: "POST",
+    body: [{
+      created_by: String(ctx.from.id),
+      scope: ownerGlobal ? "global" : "channel",
+      channel_id: channel?.id ?? null,
+      channel_name: channel?.channel_name ?? null,
+      message_text: text
+    }]
+  });
+  const announcement = rows?.[0];
+  if (!announcement?.id) throw new Error("ANNOUNCEMENT_SAVE_FAILED");
+
+  let sent = 0, failed = 0;
+  for (const telegramId of recipients) {
+    try {
+      await bot.telegram.sendMessage(telegramId, text, announcementMarkup(announcement.id));
+      sent++;
+    } catch (e) { failed++; }
+  }
+  return ctx.reply(
+    `✅ Announcement bhej diya gaya.\nAudience: ${ownerGlobal ? "All registered bot users" : channel.channel_name}\nSent: ${sent}\nFailed: ${failed}`,
+    ownerGlobal ? ownerKeyboard() : channelAdminKeyboard()
   );
 }
 
 async function processAnnouncement(ctx, session, text) {
   try {
-    await bot.telegram.sendMessage(
-      session.channel.channel_id,
-      text
-    );
-
     sessions.delete(String(ctx.from.id));
-
-    return ctx.reply(
-      `✅ Announcement ${session.channel.channel_name} par publish ho gaya.`,
-      ownerKeyboard()
-    );
-
+    return await publishAnnouncement(ctx, text, session.channel || null);
   } catch (e) {
-    console.error(e);
-    return ctx.reply(
-      "❌ Message publish nahi hua. Bot admin permissions check karein."
-    );
+    console.error("Announcement publish:", e);
+    return ctx.reply("❌ Announcement publish nahi ho saka. Database aur bot access check karein.");
   }
+}
+
+async function processAnnouncementComment(ctx, session, text) {
+  const id = Number(session.announcementId);
+  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,message_text`);
+  const announcement = rows?.[0];
+  if (!announcement) { sessions.delete(String(ctx.from.id)); return ctx.reply("Ye announcement available nahi hai."); }
+  await supabaseTable("zyntra_announcement_comments", {
+    method: "POST",
+    body: [{ announcement_id: id, telegram_id: String(ctx.from.id), comment_text: text }]
+  });
+  const recipients = await getAnnouncementRecipients(announcement.scope === "global" ? null : announcement.channel_id);
+  const display = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ") || "User";
+  const comment = `💬 Comment on announcement #${id}\n${display}: ${text}`;
+  let sent = 0;
+  for (const telegramId of recipients) {
+    try { await bot.telegram.sendMessage(telegramId, comment); sent++; } catch (_) {}
+  }
+  sessions.delete(String(ctx.from.id));
+  return ctx.reply("✅ Aapka comment post ho gaya.");
 }
 
 async function processAssignment(ctx, session, text) {
@@ -1018,7 +1095,12 @@ async function createDepositRequest(ctx, session, photo) {
     }
     // Receipt-focused OCR comes first so date/time from old transaction history
     // below the receipt is less likely to be mistaken for the current payment.
-    ocrText = `${receiptCropText}\n${enhancedText}\n${fullText}`.replace(/[\r\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 18000);
+    // Preserve OCR line boundaries: amount parsing must not combine a date's day
+    // number with a nearby misread currency glyph from another line.
+    ocrText = `${receiptCropText}\n${enhancedText}\n${fullText}`
+      .replace(/\r/g, '\n').replace(/[\t ]+/g, ' ')
+      .replace(/\n[ \t]+/g, '\n').replace(/\n{2,}/g, '\n')
+      .trim().slice(0, 18000);
   } catch (e) {
     console.error('OCR failed:', e.message);
     return askAgain('❌ Image ka text read nahi ho paaya. Screenshot blur, dark ya cut ho sakta hai. Clear original screenshot bhejein.');
@@ -1051,15 +1133,28 @@ async function createDepositRequest(ctx, session, photo) {
   for (const pattern of txnPatterns) { txnMatch = compactText.match(pattern); if (txnMatch) break; }
   const txnId = txnMatch ? txnMatch[1].replace(/[^A-Z0-9]/gi, '').toUpperCase() : null;
 
-  // Prefer amounts explicitly attached to currency symbols/codes. Avoid
-  // mistaking dates, phone numbers or transaction IDs for the paid amount.
+  // Extract money line-by-line. OCR sometimes mistakes the rupee glyph beside
+  // a date (e.g. 'November 20 at 3:14 PM') and falsely reads the day as ₹20.
+  // Date/time lines are therefore excluded unless they explicitly say Amount/Paid.
   const amountCandidates = [];
-  const currencyRegex = /(?:₹|INR\s*|Rs\.?\s*|[¥￥])([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/gi;
-  let currencyHit;
-  while ((currencyHit = currencyRegex.exec(compactText)) !== null) amountCandidates.push(currencyHit[1]);
+  const ocrLines = ocrText.split(/\n+/).map(line => line.trim()).filter(Boolean);
+  const currencyRegex = /(?:₹|INR\s*|Rs\.?\s*|[¥￥])\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/gi;
+  const dateWords = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i;
+  const explicitAmountLabel = /\b(amount|total|paid|sent|debited|transferred)\b/i;
+  for (const line of ocrLines) {
+    const looksLikeDateLine = dateWords.test(line) || /\b\d{1,2}[\/.-]\d{1,2}(?:[\/.-]\d{2,4})?\b/.test(line) || /\b\d{1,2}[:.]\d{2}\s*(?:AM|PM)\b/i.test(line);
+    if (looksLikeDateLine && !explicitAmountLabel.test(line)) continue;
+    currencyRegex.lastIndex = 0;
+    let hit;
+    while ((hit = currencyRegex.exec(line)) !== null) amountCandidates.push(hit[1]);
+  }
   if (!amountCandidates.length) {
-    const successAmount = compactText.match(/(?:amount\s*(?:paid|sent|debited)?|paid|sent|payment\s*successful)[^0-9]{0,24}([0-9]{1,7}(?:\.[0-9]{1,2})?)/i);
-    if (successAmount) amountCandidates.push(successAmount[1]);
+    for (const line of ocrLines) {
+      if (!explicitAmountLabel.test(line)) continue;
+      if (dateWords.test(line) || /\b\d{1,2}[:.]\d{2}\s*(?:AM|PM)\b/i.test(line)) continue;
+      const labelled = line.match(/(?:amount\s*(?:paid|sent|debited)?|paid|sent|debited|total)[^0-9]{0,24}([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/i);
+      if (labelled) amountCandidates.push(labelled[1]);
+    }
   }
   const amountSeen = amountCandidates.length ? Number(amountCandidates[0].replace(/,/g, '')) : null;
 
@@ -1218,6 +1313,48 @@ bot.command("cancel", async ctx => {
     "❌ Action cancel kar diya gaya.",
     isOwner(ctx) ? ownerKeyboard() : userKeyboard()
   );
+});
+
+bot.action(/^ann_react:(\d+):(like|heart|laugh|fire)$/, async ctx => {
+  const id = Number(ctx.match[1]);
+  const reaction = ctx.match[2];
+  try {
+    const announcementRows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id`);
+    const announcement = announcementRows?.[0];
+    if (!announcement) return ctx.answerCbQuery("Announcement nahi mila.", { show_alert: true });
+    if (announcement.scope === "channel") {
+      const membership = await supabaseTable(`zyntra_user_channels?select=telegram_id&telegram_id=eq.${ctx.from.id}&channel_id=eq.${announcement.channel_id}`);
+      if (!membership?.length) return ctx.answerCbQuery("Ye channel announcement aapke liye nahi hai.", { show_alert: true });
+    } else {
+      const knownUser = await supabaseTable(`zyntra_bot_users?select=telegram_id&telegram_id=eq.${ctx.from.id}`);
+      if (!knownUser?.length) return ctx.answerCbQuery("Pehle bot start karein.", { show_alert: true });
+    }
+    const rows = await supabaseTable("zyntra_announcement_reactions?on_conflict=announcement_id,telegram_id", {
+      method: "POST",
+      prefer: "resolution=merge-duplicates,return=minimal",
+      body: [{ announcement_id: id, telegram_id: String(ctx.from.id), reaction }]
+    });
+    const counts = await supabaseTable(`zyntra_announcement_reactions?select=reaction&announcement_id=eq.${id}`);
+    const total = (counts || []).filter(x => x.reaction === reaction).length;
+    return ctx.answerCbQuery(`Reaction saved. ${reaction}: ${total}`);
+  } catch (e) {
+    console.error("Announcement reaction:", e);
+    return ctx.answerCbQuery("Reaction save nahi ho saka.", { show_alert: true });
+  }
+});
+
+bot.action(/^ann_comment:(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]);
+  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id`);
+  const a = rows?.[0];
+  if (!a) return ctx.answerCbQuery("Announcement nahi mila.", { show_alert: true });
+  if (a.scope === "channel") {
+    const mapped = await supabaseTable(`zyntra_user_channels?select=telegram_id&telegram_id=eq.${ctx.from.id}&channel_id=eq.${a.channel_id}`);
+    if (!mapped?.length) return ctx.answerCbQuery("Ye channel announcement aapke liye nahi hai.", { show_alert: true });
+  }
+  await ctx.answerCbQuery();
+  setSession(ctx, { action: "announcement_comment", announcementId: id });
+  return ctx.reply("💬 Apna comment bhejein. Ye isi announcement ke participants ko dikhaya jayega. Cancel: /cancel");
 });
 
 bot.action("check_membership", async ctx => {
@@ -1515,7 +1652,7 @@ bot.on("text", async ctx => {
       await isChannelPaymentAdmin(uid, session.request?.channel_id).catch(() => false);
 
     if (!isOwner(ctx) && !adminSession && !userDepositSession && !authorizedDepositReview &&
-      session.action !== "active_channel" && session.action !== "user_channel_pick") {
+      session.action !== "active_channel" && session.action !== "user_channel_pick" && session.action !== "announcement_comment") {
       sessions.delete(uid);
       return ctx.reply("❌ Is action ki permission nahi hai. Menu se option dobara select karein.");
     }
@@ -1759,12 +1896,11 @@ bot.on("text", async ctx => {
       return processChannelChoice(ctx, session, text);
     }
 
-    if (
-      session.action === "announcement_target" ||
-      session.action === "admin_announcement"
-    ) {
+    if (["announcement_global", "announcement_target", "admin_announcement"].includes(session.action)) {
+      if (session.action === "announcement_global" && !isOwner(ctx)) return ctx.reply("Owner only.");
       return processAnnouncement(ctx, session, text);
     }
+    if (session.action === "announcement_comment") return processAnnouncementComment(ctx, session, text);
 
     if (session.action === "admin_scanner") {
       return processAssignment(
@@ -1786,15 +1922,22 @@ bot.on("text", async ctx => {
     session?.action === "active_channel" ? session : null;
 
   /* Owner Panel Back button fix */
-  if (key === "Back to User Dashboard" && active?.channel) {
-    const fresh = await refreshChannel(active.channel.id)
-      .catch(() => active.channel);
-
-    return showChannelDashboard(
-      ctx,
-      fresh || active.channel,
-      true
-    );
+  if (key === "Back to User Dashboard") {
+    let selected = active?.channel || null;
+    if (!selected) {
+      const remembered = await supabaseTable(
+        `zyntra_user_channels?select=channel_id&telegram_id=eq.${uid}&order=updated_at.desc&limit=1`
+      ).catch(() => []);
+      if (remembered?.[0]?.channel_id) {
+        const found = await refreshChannel(remembered[0].channel_id).catch(() => null);
+        selected = found || null;
+      }
+    }
+    if (selected) {
+      const fresh = await refreshChannel(selected.id).catch(() => selected);
+      return showChannelDashboard(ctx, fresh || selected, true);
+    }
+    return showMainMenu(ctx);
   }
 
   /* Refresh channel pause settings before processing dashboard actions */
