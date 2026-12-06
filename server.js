@@ -51,58 +51,54 @@ const bot = new Telegraf(BOT_TOKEN, {
 const sessions = new Map();
 let botInfo = null;
 
-// Show a live 10%-step progress indicator only for handlers that take
-// noticeable time. Progress speed follows elapsed processing time; 100% is
-// shown only when the handler is actually ready to reply.
+// Show elapsed processing time only while an update is genuinely running.
+// The status appears after a short delay, advances in real seconds, and is
+// retried for deletion so it does not remain stuck on "Processing".
 bot.use(async (ctx, next) => {
   const chatId = ctx.chat?.id || ctx.callbackQuery?.message?.chat?.id;
   const hasUserUpdate = Boolean(ctx.from && (ctx.message || ctx.callbackQuery));
   if (!chatId || !hasUserUpdate) return next();
 
-  let statusMessage;
+  let statusMessage = null;
   let stopped = false;
-  let progress = 0;
-  let startedAt = Date.now();
+  const startedAt = Date.now();
   let showTimer;
   let tickTimer;
-  let nextStepTimer;
-  const render = value => `⏳ Processing... ${value}%`;
-  const scheduleStep = () => {
-    if (stopped || !statusMessage || progress >= 90) return;
-    const elapsed = Date.now() - startedAt;
-    // Quick jobs count briskly; long jobs slow down naturally and hold at 90%
-    // rather than falsely claiming completion before the work has finished.
-    const delay = elapsed < 2500 ? 180 : elapsed < 7000 ? 450 : elapsed < 15000 ? 850 : 1400;
-    nextStepTimer = setTimeout(async () => {
-      if (stopped || !statusMessage) return;
-      progress = Math.min(90, progress + 10);
-      await ctx.telegram.editMessageText(chatId, statusMessage.message_id, undefined, render(progress)).catch(() => {});
-      scheduleStep();
-    }, delay);
-    nextStepTimer.unref?.();
-  };
+  const elapsedText = () => `⏳ Processing... ${Math.max(1, Math.ceil((Date.now() - startedAt) / 1000))}s`;
+
   const stop = async () => {
     if (stopped) return;
     stopped = true;
     clearTimeout(showTimer);
     clearInterval(tickTimer);
-    clearTimeout(nextStepTimer);
-    if (statusMessage?.message_id) {
+    if (!statusMessage?.message_id) return;
+
+    let removed = false;
+    for (let attempt = 0; attempt < 3 && !removed; attempt++) {
       try {
-        await ctx.telegram.editMessageText(chatId, statusMessage.message_id, undefined, render(100));
-        await new Promise(resolve => setTimeout(resolve, 180));
         await ctx.telegram.deleteMessage(chatId, statusMessage.message_id);
-      } catch (_) {}
+        removed = true;
+      } catch (error) {
+        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+        else console.warn("Processing status delete failed:", error?.description || error?.message || error);
+      }
+    }
+    // If Telegram temporarily refuses deletion, replace the stale progress
+    // text with a neutral completed status rather than leaving it stuck.
+    if (!removed) {
+      await ctx.telegram.editMessageText(chatId, statusMessage.message_id, undefined, "✅ Completed").catch(() => {});
     }
   };
-  // Fast handlers remain completely clean.
+
   showTimer = setTimeout(async () => {
     if (stopped) return;
     try {
-      statusMessage = await ctx.telegram.sendMessage(chatId, render(10));
-      progress = 10;
-      startedAt = Date.now();
-      scheduleStep();
+      statusMessage = await ctx.telegram.sendMessage(chatId, elapsedText());
+      tickTimer = setInterval(async () => {
+        if (stopped || !statusMessage) return;
+        await ctx.telegram.editMessageText(chatId, statusMessage.message_id, undefined, elapsedText()).catch(() => {});
+      }, 1000);
+      tickTimer.unref?.();
     } catch (_) {}
   }, 900);
   showTimer.unref?.();
@@ -206,8 +202,19 @@ const isOwner = ctx => String(ctx.from?.id) === OWNER_ID;
 const cleanButton = v =>
   String(v || "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
 
-const setSession = (ctx, data) =>
-  sessions.set(String(ctx.from.id), data);
+const setSession = (ctx, data) => {
+  const uid = String(ctx.from.id);
+  const previous = sessions.get(uid);
+  const next = { ...data };
+  // Keep a channel admin's selected channel while moving between panel steps.
+  // Explicit channel/admin values always win (e.g. switching channels).
+  if (!isOwner(ctx) && previous?.admin && previous?.channel) {
+    if (!Object.prototype.hasOwnProperty.call(next, "channel")) next.channel = previous.channel;
+    if (!Object.prototype.hasOwnProperty.call(next, "admin")) next.admin = true;
+  }
+  sessions.set(uid, next);
+  return next;
+};
 
 const getSession = ctx =>
   sessions.get(String(ctx.from.id));
@@ -425,6 +432,29 @@ async function saveAnnouncementEmojiSettings(channel, emojis) {
     });
   }
   return emojis;
+}
+
+async function getAnnouncementAutoDeleteSettings(channel = null) {
+  const filter = channel
+    ? `scope=eq.channel&channel_id=eq.${encodeURIComponent(channel.id)}`
+    : "scope=eq.global&channel_id=is.null";
+  const rows = await supabaseTable(`zyntra_announcement_auto_delete_settings?select=*&${filter}&limit=1`);
+  return rows?.[0] || { scope: channel ? "channel" : "global", channel_id: channel?.id ?? null, auto_delete_hours: 0 };
+}
+
+async function saveAnnouncementAutoDeleteSettings(channel, hours) {
+  const scope = channel ? "channel" : "global";
+  const channelId = channel?.id ?? null;
+  const existing = await getAnnouncementAutoDeleteSettings(channel);
+  const payload = { auto_delete_hours: hours, updated_at: new Date().toISOString() };
+  if (existing.id) {
+    await supabaseTable(`zyntra_announcement_auto_delete_settings?id=eq.${existing.id}`, { method: "PATCH", body: payload });
+  } else {
+    await supabaseTable("zyntra_announcement_auto_delete_settings", {
+      method: "POST", body: [{ scope, channel_id: channelId, ...payload }]
+    });
+  }
+  return hours;
 }
 
 async function getAnnouncement(id) {
@@ -843,13 +873,24 @@ function announcementManagerKeyboard() {
     [Markup.button.callback("➕ 1. Create Post In Bot", "ann_manage:create")],
     [Markup.button.callback("😀 2. Edit Emoji", "ann_manage:emoji")],
     [Markup.button.callback("✏️ 3. Edit Post", "ann_manage:edit")],
-    [Markup.button.callback("🗑️ 4. Delete Post", "ann_manage:delete")]
+    [Markup.button.callback("🗑️ 4. Delete Post", "ann_manage:delete")],
+    [Markup.button.callback("⏱️ 5. Auto Delete Timer (Future Posts)", "ann_manage:auto")]
   ]);
 }
 
 async function startAnnouncement(ctx, channel = null) {
   setSession(ctx, { action: "announcement_manager", channel: channel || null, admin: Boolean(channel) });
   return ctx.reply(`📣 ANNOUNCEMENT MANAGER\n\nAudience: ${channel ? channel.channel_name + " ke users" : "Sabhi registered bot users"}\n\nAction select karein:`, announcementManagerKeyboard());
+}
+
+async function showAnnouncementAutoDeleteSettings(ctx, channel = null) {
+  const settings = await getAnnouncementAutoDeleteSettings(channel);
+  const hours = Number(settings.auto_delete_hours || 0);
+  setSession(ctx, { action: "announcement_manager", channel: channel || null, admin: Boolean(channel) });
+  return ctx.reply(
+    `⏱️ FUTURE POST AUTO DELETE\n\nCurrent setting: ${hours > 0 ? `${hours} hour(s)` : "OFF"}\n\nYe setting sirf aane wale ${channel ? "is channel ke" : "global"} announcements par apply hogi. Existing posts change nahi honge.\n\n1 se 47 hours set karein, ya 0 bhejkar OFF karein. Cancel: /cancel`,
+    announcementManagerKeyboard()
+  );
 }
 
 async function listManagedAnnouncements(ctx, mode, channel = null) {
@@ -940,6 +981,14 @@ async function publishAnnouncement(ctx, text, channel = null) {
   const recipients = await getAnnouncementRecipients(channel?.id ?? null);
   if (!recipients.length) return ctx.reply("⚠️ Is audience mein abhi koi registered bot user nahi mila.");
 
+  const [emojiSettings, autoDeleteSettings] = await Promise.all([
+    getAnnouncementEmojiSettings(channel),
+    getAnnouncementAutoDeleteSettings(channel)
+  ]);
+  const autoDeleteHours = Number(autoDeleteSettings?.auto_delete_hours || 0);
+  const autoDeleteAt = autoDeleteHours > 0
+    ? new Date(Date.now() + autoDeleteHours * 60 * 60 * 1000).toISOString()
+    : null;
   const rows = await supabaseTable("zyntra_announcements", {
     method: "POST",
     body: [{
@@ -948,7 +997,8 @@ async function publishAnnouncement(ctx, text, channel = null) {
       channel_id: channel?.id ?? null,
       channel_name: channel?.channel_name ?? null,
       message_text: text,
-      reaction_emojis: (await getAnnouncementEmojiSettings(channel))?.reaction_emojis || DEFAULT_ANNOUNCEMENT_EMOJIS
+      reaction_emojis: emojiSettings?.reaction_emojis || DEFAULT_ANNOUNCEMENT_EMOJIS,
+      auto_delete_at: autoDeleteAt
     }]
   });
   const announcement = rows?.[0];
@@ -965,15 +1015,15 @@ async function publishAnnouncement(ctx, text, channel = null) {
       sent++;
     } catch (e) { failed++; }
   }
-  return ctx.reply(
-    `✅ Announcement bhej diya gaya.\nAudience: ${ownerGlobal ? "All registered bot users" : channel.channel_name}\nSent: ${sent}\nFailed: ${failed}`,
-    ownerGlobal ? ownerKeyboard() : channelAdminKeyboard()
-  );
+  console.log(`Announcement #${announcement.id} published. Audience=${ownerGlobal ? "global" : channel.channel_name}, sent=${sent}, failed=${failed}, autoDeleteHours=${autoDeleteHours}`);
+  // The delivered post itself is the confirmation; do not send an extra summary message.
+  return null;
 }
 
 async function processAnnouncement(ctx, session, text) {
   try {
-    sessions.delete(String(ctx.from.id));
+    if (session.admin && session.channel) setSession(ctx, { action: "active_channel", channel: session.channel, admin: true });
+    else sessions.delete(String(ctx.from.id));
     return await publishAnnouncement(ctx, text, session.channel || null);
   } catch (e) {
     console.error("Announcement publish:", e);
@@ -1530,26 +1580,39 @@ bot.start(showMainMenu);
 bot.command("menu", showMainMenu);
 
 bot.command("cancel", async ctx => {
+  const previous = getSession(ctx);
+  if (!isOwner(ctx) && previous?.admin && previous?.channel && await isChannelPaymentAdmin(ctx.from.id, previous.channel.id).catch(() => false)) {
+    setSession(ctx, { action: "active_channel", channel: previous.channel, admin: true });
+    return ctx.reply("❌ Action cancel kar diya gaya.", channelAdminKeyboard());
+  }
   sessions.delete(String(ctx.from.id));
-
-  return ctx.reply(
-    "❌ Action cancel kar diya gaya.",
-    isOwner(ctx) ? ownerKeyboard() : userKeyboard()
-  );
+  return ctx.reply("❌ Action cancel kar diya gaya.", isOwner(ctx) ? ownerKeyboard() : userKeyboard());
 });
 
-bot.action(/^ann_manage:(create|emoji|edit|delete|back)$/, async ctx => {
+bot.action(/^ann_manage:(create|emoji|edit|delete|auto|back)$/, async ctx => {
   const action = ctx.match[1];
   const session = getSession(ctx) || {};
   const channel = isOwner(ctx) ? null : session.channel;
   if (!isOwner(ctx) && (!session.admin || !channel)) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
   await ctx.answerCbQuery();
-  if (action === "back") return ctx.reply("📣 ANNOUNCEMENT MANAGER", announcementManagerKeyboard());
+  if (action === "back") {
+    setSession(ctx, { action: "announcement_manager", channel, admin: Boolean(channel) });
+    return ctx.reply("📣 ANNOUNCEMENT MANAGER", announcementManagerKeyboard());
+  }
+  if (action === "auto") {
+    setSession(ctx, { action: "announcement_auto_delete_default_hours", channel, admin: Boolean(channel) });
+    const settings = await getAnnouncementAutoDeleteSettings(channel);
+    return ctx.reply(`⏱️ Future post auto-delete setting\nCurrent: ${Number(settings.auto_delete_hours || 0) > 0 ? `${settings.auto_delete_hours} hours` : "OFF"}\n\n1–47 hours bhejein. OFF karne ke liye 0 bhejein. Ye sirf naye posts par apply hoga. Cancel: /cancel`);
+  }
   if (action === "create") {
     setSession(ctx, { action: channel ? "admin_announcement" : "announcement_global", channel, admin: Boolean(channel) });
     return ctx.reply("📣 Announcement message bhejein. Create ka existing format same rahega. Cancel: /cancel");
   }
-  if (action === "emoji") return showEmojiEditor(ctx, channel);
+  if (action === "emoji") {
+    setSession(ctx, { action: "announcement_manager", channel, admin: Boolean(channel) });
+    return showEmojiEditor(ctx, channel);
+  }
+  setSession(ctx, { action: "announcement_manager", channel, admin: Boolean(channel) });
   return listManagedAnnouncements(ctx, action, channel);
 });
 
@@ -1958,8 +2021,8 @@ bot.on("text", async ctx => {
   }
 
   if (session) {
-    const adminSession = Boolean(session.admin) &&
-      ["admin_announcement", "admin_scanner", "announcement_add_emoji_global", "announcement_remove_emoji_global"].includes(session.action);
+    const adminSession = Boolean(session.admin && session.channel) &&
+      await isChannelPaymentAdmin(uid, session.channel.id).catch(() => false);
     const userDepositSession = ["deposit_amount", "deposit_screenshot"].includes(session.action);
     const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason"].includes(session.action) &&
       await isChannelPaymentAdmin(uid, session.request?.channel_id).catch(() => false);
@@ -2213,6 +2276,21 @@ bot.on("text", async ctx => {
       if (session.action === "announcement_global" && !isOwner(ctx)) return ctx.reply("Owner only.");
       return processAnnouncement(ctx, session, text);
     }
+    if (session.action === "announcement_auto_delete_default_hours") {
+      const hours = Number(text.trim());
+      if (!Number.isInteger(hours) || hours < 0 || hours > 47) {
+        return ctx.reply("0 se 47 ke beech poore hours bhejein. 0 = OFF. Cancel: /cancel");
+      }
+      const channel = isOwner(ctx) ? null : session.channel;
+      if (!isOwner(ctx) && (!session.admin || !channel || !(await isChannelPaymentAdmin(uid, channel.id).catch(() => false)))) {
+        sessions.delete(uid);
+        return ctx.reply("Permission nahi hai. Channel admin panel dobara kholein.");
+      }
+      await saveAnnouncementAutoDeleteSettings(channel, hours);
+      setSession(ctx, { action: "announcement_manager", channel, admin: Boolean(channel) });
+      return ctx.reply(`✅ Future announcement auto-delete ${hours > 0 ? `${hours} hour(s)` : "OFF"} set ho gaya. Existing posts par koi change nahi hoga.`, announcementManagerKeyboard());
+    }
+
     if (session.action === "announcement_auto_delete_hours") {
       const hours = Number(text.trim());
       if (!Number.isInteger(hours) || hours < 1 || hours > 47) {
@@ -2239,7 +2317,6 @@ bot.on("text", async ctx => {
       return ctx.reply(`✅ Post #${session.announcementId} edit ho gaya.\nUpdated: ${result.updated}\nFailed: ${result.failed}`);
     }
     if (["announcement_add_emoji_global", "announcement_remove_emoji_global"].includes(session.action)) {
-      sessions.delete(String(ctx.from.id));
       const channel = isOwner(ctx) ? null : session.channel;
       if (!isOwner(ctx) && (!session.admin || !channel)) return ctx.reply("Permission nahi hai.");
       const emoji = text.trim();
@@ -2250,11 +2327,13 @@ bot.on("text", async ctx => {
         if (current.includes(emoji)) return ctx.reply("Ye emoji pehle se added hai.", announcementManagerKeyboard());
         if (current.length >= 8) return ctx.reply("Maximum 8 reaction emojis allowed hain.", announcementManagerKeyboard());
         await saveAnnouncementEmojiSettings(channel, [...current, emoji]);
+        setSession(ctx, { action: "announcement_manager", channel, admin: Boolean(channel) });
         return ctx.reply(`✅ ${emoji} aage ke announcements ke liye add ho gaya.`, announcementManagerKeyboard());
       }
       if (!current.includes(emoji)) return ctx.reply("Ye emoji current list mein nahi hai.", announcementManagerKeyboard());
       if (current.length <= 1) return ctx.reply("Kam se kam ek reaction emoji rehna zaroori hai.", announcementManagerKeyboard());
       await saveAnnouncementEmojiSettings(channel, current.filter(item => item !== emoji));
+      setSession(ctx, { action: "announcement_manager", channel, admin: Boolean(channel) });
       return ctx.reply(`✅ ${emoji} aage ke announcements se remove ho gaya.`, announcementManagerKeyboard());
     }
     if (session.action === "announcement_comment") return processAnnouncementComment(ctx, session, text);
@@ -2275,8 +2354,12 @@ bot.on("text", async ctx => {
   }
 
   const key = cleanButton(text);
-  const active =
-    session?.action === "active_channel" ? session : null;
+  // Resolve the selected channel from any valid admin workflow session too;
+  // the previous code only recognized action === active_channel and lost the
+  // context after the first multi-step admin button.
+  const active = session?.channel
+    ? { action: "active_channel", channel: session.channel, admin: Boolean(session.admin) }
+    : (session?.action === "active_channel" ? session : null);
 
   /* Owner Panel Back button fix */
   if (key === "Back to User Dashboard") {
