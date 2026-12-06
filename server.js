@@ -419,31 +419,60 @@ async function refreshAnnouncementMessages(id) {
   }
 }
 
-async function showAnnouncementComments(ctx, id) {
-  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,message_text`);
-  const a = rows?.[0];
-  if (!a) return ctx.reply("Ye announcement available nahi hai.");
-  if (a.scope === "channel") {
-    const mapped = await supabaseTable(`zyntra_user_channels?select=telegram_id&telegram_id=eq.${ctx.from.id}&channel_id=eq.${a.channel_id}`);
-    if (!mapped?.length) return ctx.reply("Ye channel announcement aapke liye nahi hai.");
+function escapeAnnouncementHtml(value) {
+  return String(value ?? "").replace(/[&<>\"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '\"': "&quot;" }[ch]));
+}
+
+async function buildAnnouncementCommentsView(ctx, id) {
+  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,message_text,created_at`);
+  const announcement = rows?.[0];
+  if (!announcement) return null;
+  if (announcement.scope === "channel") {
+    const mapped = await supabaseTable(`zyntra_user_channels?select=telegram_id&telegram_id=eq.${ctx.from.id}&channel_id=eq.${announcement.channel_id}`);
+    if (!mapped?.length) return { error: "Ye channel announcement aapke liye nahi hai." };
   } else {
     const known = await supabaseTable(`zyntra_bot_users?select=telegram_id&telegram_id=eq.${ctx.from.id}`);
-    if (!known?.length) return ctx.reply("Pehle bot start karein.");
+    if (!known?.length) return { error: "Pehle bot start karein." };
   }
-  const comments = await supabaseTable(`zyntra_announcement_comments?select=telegram_id,comment_text,created_at&announcement_id=eq.${id}&order=created_at.asc&limit=30`);
-  const lines = (comments || []).map((c, i) => `${i + 1}. ${String(c.telegram_id) === String(ctx.from.id) ? "You" : `User ${String(c.telegram_id).slice(-4)}`}
-${c.comment_text}`);
-  const body = `💬 **Comments**
-Announcement #${id}
 
-${lines.length ? lines.join("\n\n") : "Abhi koi comment nahi hai. Pehla comment karein!"}`;
-  return ctx.reply(body, {
-    parse_mode: "Markdown",
-    ...Markup.inlineKeyboard([
-      [Markup.button.callback("✍️ Add Comment", `ann_comment:${id}`)],
-      [Markup.button.callback("🔄 Refresh", `ann_comments:${id}`)]
-    ])
+  const comments = await supabaseTable(`zyntra_announcement_comments?select=telegram_id,comment_text,created_at&announcement_id=eq.${id}&order=created_at.asc&limit=50`);
+  const userIds = [...new Set((comments || []).map(c => String(c.telegram_id)))];
+  const profiles = userIds.length
+    ? await supabaseTable(`zyntra_bot_users?select=telegram_id,username,display_name&telegram_id=in.(${userIds.map(encodeURIComponent).join(",")})`)
+    : [];
+  const profileMap = new Map((profiles || []).map(u => [String(u.telegram_id), u]));
+  const commentLines = (comments || []).map((c, i) => {
+    const profile = profileMap.get(String(c.telegram_id));
+    const name = profile?.display_name || (profile?.username ? `@${profile.username}` : `User ${String(c.telegram_id).slice(-4)}`);
+    const date = c.created_at ? new Date(c.created_at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" }) : "";
+    return `<b>${i + 1}. ${escapeAnnouncementHtml(name)}</b>${date ? `  <i>${escapeAnnouncementHtml(date)}</i>` : ""}\n${escapeAnnouncementHtml(c.comment_text)}`;
   });
+  const original = escapeAnnouncementHtml(announcement.message_text);
+  const body = `💬 <b>Discussion</b>  ·  ${comments?.length || 0} comments\n\n` +
+    `📣 <b>Original announcement</b>\n${original}\n\n` +
+    `━━━━━━━━━━━━━━━━━━\n` +
+    (commentLines.length ? commentLines.join("\n\n") : `<i>Abhi koi comment nahi hai. Discussion shuru karein!</i>`);
+  const markup = Markup.inlineKeyboard([
+    [Markup.button.callback("✍️ Add comment", `ann_comment:${id}`)],
+    [Markup.button.callback("🔄 Refresh", `ann_comments:${id}`)]
+  ]);
+  return { body, markup };
+}
+
+async function showAnnouncementComments(ctx, id) {
+  const view = await buildAnnouncementCommentsView(ctx, id);
+  if (!view) return ctx.reply("Ye announcement available nahi hai.");
+  if (view.error) return ctx.reply(view.error);
+  try {
+    if (ctx.callbackQuery?.message) {
+      return await ctx.editMessageText(view.body, { parse_mode: "HTML", ...view.markup });
+    }
+  } catch (e) {
+    if (!String(e?.description || e?.message || "").includes("message is not modified")) {
+      console.error("Announcement discussion render:", e);
+    }
+  }
+  return ctx.reply(view.body, { parse_mode: "HTML", ...view.markup });
 }
 
 async function showChannelDashboard(ctx, channel, admin = false) {
@@ -844,6 +873,18 @@ async function processAnnouncementComment(ctx, session, text) {
   });
   sessions.delete(String(ctx.from.id));
   await refreshAnnouncementMessages(id);
+
+  const view = await buildAnnouncementCommentsView(ctx, id);
+  if (view && !view.error && session.threadChatId && session.threadMessageId) {
+    await bot.telegram.editMessageText(
+      session.threadChatId,
+      Number(session.threadMessageId),
+      undefined,
+      view.body,
+      { parse_mode: "HTML", ...view.markup }
+    ).catch(e => console.error("Discussion thread update:", e?.description || e?.message || e));
+    return ctx.reply("✅ Comment add ho gaya.");
+  }
   await ctx.reply("✅ Comment add ho gaya.");
   return showAnnouncementComments(ctx, id);
 }
@@ -1412,8 +1453,13 @@ bot.action(/^ann_comment:(\d+)$/, async ctx => {
     if (!known?.length) return ctx.answerCbQuery("Pehle bot start karein.", { show_alert: true });
   }
   await ctx.answerCbQuery();
-  setSession(ctx, { action: "announcement_comment", announcementId: id });
-  return ctx.reply("💬 Apna comment bhejein. Ye isi announcement ke shared comments mein dikhega. Cancel: /cancel");
+  setSession(ctx, {
+    action: "announcement_comment",
+    announcementId: id,
+    threadChatId: ctx.callbackQuery.message?.chat?.id,
+    threadMessageId: ctx.callbackQuery.message?.message_id
+  });
+  return ctx.reply("✍️ Apna comment type karke bhejein. Comment isi shared discussion mein add hoga. Cancel: /cancel");
 });
 
 bot.action("check_membership", async ctx => {
