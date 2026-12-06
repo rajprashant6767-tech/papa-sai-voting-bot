@@ -391,13 +391,59 @@ async function getAnnouncementRecipients(channelId = null) {
   return [...new Set((rows || []).map(x => String(x.telegram_id)).filter(Boolean))];
 }
 
-function announcementMarkup(id) {
+async function getAnnouncementStats(id) {
+  const [reactionRows, commentRows] = await Promise.all([
+    supabaseTable(`zyntra_announcement_reactions?select=reaction&announcement_id=eq.${id}`),
+    supabaseTable(`zyntra_announcement_comments?select=id&announcement_id=eq.${id}`)
+  ]);
+  const counts = { like: 0, heart: 0, laugh: 0, fire: 0 };
+  for (const row of reactionRows || []) if (counts[row.reaction] !== undefined) counts[row.reaction]++;
+  return { counts, comments: (commentRows || []).length };
+}
+
+async function announcementMarkup(id) {
+  const stats = await getAnnouncementStats(id);
   return Markup.inlineKeyboard([[
-    Markup.button.callback("👍", `ann_react:${id}:like`),
-    Markup.button.callback("❤️", `ann_react:${id}:heart`),
-    Markup.button.callback("😂", `ann_react:${id}:laugh`),
-    Markup.button.callback("🔥", `ann_react:${id}:fire`)
-  ], [Markup.button.callback("💬 Comment", `ann_comment:${id}`)]]);
+    Markup.button.callback(`👍 ${stats.counts.like}`, `ann_react:${id}:like`),
+    Markup.button.callback(`❤️ ${stats.counts.heart}`, `ann_react:${id}:heart`),
+    Markup.button.callback(`😂 ${stats.counts.laugh}`, `ann_react:${id}:laugh`),
+    Markup.button.callback(`🔥 ${stats.counts.fire}`, `ann_react:${id}:fire`)
+  ], [Markup.button.callback(`💬 Comments (${stats.comments})`, `ann_comments:${id}`)]]);
+}
+
+async function refreshAnnouncementMessages(id) {
+  const markup = await announcementMarkup(id);
+  const deliveries = await supabaseTable(`zyntra_announcement_deliveries?select=chat_id,message_id&announcement_id=eq.${id}`);
+  for (const item of deliveries || []) {
+    await bot.telegram.editMessageReplyMarkup(item.chat_id, Number(item.message_id), undefined, markup.reply_markup).catch(() => {});
+  }
+}
+
+async function showAnnouncementComments(ctx, id) {
+  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,message_text`);
+  const a = rows?.[0];
+  if (!a) return ctx.reply("Ye announcement available nahi hai.");
+  if (a.scope === "channel") {
+    const mapped = await supabaseTable(`zyntra_user_channels?select=telegram_id&telegram_id=eq.${ctx.from.id}&channel_id=eq.${a.channel_id}`);
+    if (!mapped?.length) return ctx.reply("Ye channel announcement aapke liye nahi hai.");
+  } else {
+    const known = await supabaseTable(`zyntra_bot_users?select=telegram_id&telegram_id=eq.${ctx.from.id}`);
+    if (!known?.length) return ctx.reply("Pehle bot start karein.");
+  }
+  const comments = await supabaseTable(`zyntra_announcement_comments?select=telegram_id,comment_text,created_at&announcement_id=eq.${id}&order=created_at.asc&limit=30`);
+  const lines = (comments || []).map((c, i) => `${i + 1}. ${String(c.telegram_id) === String(ctx.from.id) ? "You" : `User ${String(c.telegram_id).slice(-4)}`}
+${c.comment_text}`);
+  const body = `💬 **Comments**
+Announcement #${id}
+
+${lines.length ? lines.join("\n\n") : "Abhi koi comment nahi hai. Pehla comment karein!"}`;
+  return ctx.reply(body, {
+    parse_mode: "Markdown",
+    ...Markup.inlineKeyboard([
+      [Markup.button.callback("✍️ Add Comment", `ann_comment:${id}`)],
+      [Markup.button.callback("🔄 Refresh", `ann_comments:${id}`)]
+    ])
+  });
 }
 
 async function showChannelDashboard(ctx, channel, admin = false) {
@@ -756,7 +802,11 @@ async function publishAnnouncement(ctx, text, channel = null) {
   let sent = 0, failed = 0;
   for (const telegramId of recipients) {
     try {
-      await bot.telegram.sendMessage(telegramId, text, announcementMarkup(announcement.id));
+      const sentMessage = await bot.telegram.sendMessage(telegramId, text, { ...(await announcementMarkup(announcement.id)) });
+      await supabaseTable("zyntra_announcement_deliveries?on_conflict=announcement_id,telegram_id", {
+        method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
+        body: [{ announcement_id: announcement.id, telegram_id: String(telegramId), chat_id: String(telegramId), message_id: sentMessage.message_id }]
+      });
       sent++;
     } catch (e) { failed++; }
   }
@@ -778,22 +828,24 @@ async function processAnnouncement(ctx, session, text) {
 
 async function processAnnouncementComment(ctx, session, text) {
   const id = Number(session.announcementId);
-  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,message_text`);
+  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id`);
   const announcement = rows?.[0];
   if (!announcement) { sessions.delete(String(ctx.from.id)); return ctx.reply("Ye announcement available nahi hai."); }
+  if (announcement.scope === "channel") {
+    const membership = await supabaseTable(`zyntra_user_channels?select=telegram_id&telegram_id=eq.${ctx.from.id}&channel_id=eq.${announcement.channel_id}`);
+    if (!membership?.length) { sessions.delete(String(ctx.from.id)); return ctx.reply("Ye channel announcement aapke liye nahi hai."); }
+  } else {
+    const known = await supabaseTable(`zyntra_bot_users?select=telegram_id&telegram_id=eq.${ctx.from.id}`);
+    if (!known?.length) { sessions.delete(String(ctx.from.id)); return ctx.reply("Pehle bot start karein."); }
+  }
   await supabaseTable("zyntra_announcement_comments", {
     method: "POST",
     body: [{ announcement_id: id, telegram_id: String(ctx.from.id), comment_text: text }]
   });
-  const recipients = await getAnnouncementRecipients(announcement.scope === "global" ? null : announcement.channel_id);
-  const display = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ") || "User";
-  const comment = `💬 Comment on announcement #${id}\n${display}: ${text}`;
-  let sent = 0;
-  for (const telegramId of recipients) {
-    try { await bot.telegram.sendMessage(telegramId, comment); sent++; } catch (_) {}
-  }
   sessions.delete(String(ctx.from.id));
-  return ctx.reply("✅ Aapka comment post ho gaya.");
+  await refreshAnnouncementMessages(id);
+  await ctx.reply("✅ Comment add ho gaya.");
+  return showAnnouncementComments(ctx, id);
 }
 
 async function processAssignment(ctx, session, text) {
@@ -1329,18 +1381,22 @@ bot.action(/^ann_react:(\d+):(like|heart|laugh|fire)$/, async ctx => {
       const knownUser = await supabaseTable(`zyntra_bot_users?select=telegram_id&telegram_id=eq.${ctx.from.id}`);
       if (!knownUser?.length) return ctx.answerCbQuery("Pehle bot start karein.", { show_alert: true });
     }
-    const rows = await supabaseTable("zyntra_announcement_reactions?on_conflict=announcement_id,telegram_id", {
+    await supabaseTable("zyntra_announcement_reactions?on_conflict=announcement_id,telegram_id", {
       method: "POST",
       prefer: "resolution=merge-duplicates,return=minimal",
       body: [{ announcement_id: id, telegram_id: String(ctx.from.id), reaction }]
     });
-    const counts = await supabaseTable(`zyntra_announcement_reactions?select=reaction&announcement_id=eq.${id}`);
-    const total = (counts || []).filter(x => x.reaction === reaction).length;
-    return ctx.answerCbQuery(`Reaction saved. ${reaction}: ${total}`);
+    await refreshAnnouncementMessages(id);
+    return ctx.answerCbQuery("Reaction update ho gaya.");
   } catch (e) {
     console.error("Announcement reaction:", e);
     return ctx.answerCbQuery("Reaction save nahi ho saka.", { show_alert: true });
   }
+});
+
+bot.action(/^ann_comments:(\d+)$/, async ctx => {
+  await ctx.answerCbQuery();
+  return showAnnouncementComments(ctx, Number(ctx.match[1]));
 });
 
 bot.action(/^ann_comment:(\d+)$/, async ctx => {
@@ -1351,10 +1407,13 @@ bot.action(/^ann_comment:(\d+)$/, async ctx => {
   if (a.scope === "channel") {
     const mapped = await supabaseTable(`zyntra_user_channels?select=telegram_id&telegram_id=eq.${ctx.from.id}&channel_id=eq.${a.channel_id}`);
     if (!mapped?.length) return ctx.answerCbQuery("Ye channel announcement aapke liye nahi hai.", { show_alert: true });
+  } else {
+    const known = await supabaseTable(`zyntra_bot_users?select=telegram_id&telegram_id=eq.${ctx.from.id}`);
+    if (!known?.length) return ctx.answerCbQuery("Pehle bot start karein.", { show_alert: true });
   }
   await ctx.answerCbQuery();
   setSession(ctx, { action: "announcement_comment", announcementId: id });
-  return ctx.reply("💬 Apna comment bhejein. Ye isi announcement ke participants ko dikhaya jayega. Cancel: /cancel");
+  return ctx.reply("💬 Apna comment bhejein. Ye isi announcement ke shared comments mein dikhega. Cancel: /cancel");
 });
 
 bot.action("check_membership", async ctx => {
