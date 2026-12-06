@@ -396,19 +396,28 @@ async function getAnnouncementStats(id) {
     supabaseTable(`zyntra_announcement_reactions?select=reaction&announcement_id=eq.${id}`),
     supabaseTable(`zyntra_announcement_comments?select=id&announcement_id=eq.${id}`)
   ]);
-  const counts = { like: 0, heart: 0, laugh: 0, fire: 0 };
-  for (const row of reactionRows || []) if (counts[row.reaction] !== undefined) counts[row.reaction]++;
+  const counts = {};
+  for (const row of reactionRows || []) counts[row.reaction] = (counts[row.reaction] || 0) + 1;
   return { counts, comments: (commentRows || []).length };
 }
 
+const DEFAULT_ANNOUNCEMENT_EMOJIS = ["👍", "❤️", "😂", "🔥"];
+const EMOJI_CHOICES = ["👍","❤️","😂","🔥","😍","🥰","👏","🎉","😢","😡","🤔","🤯","🙏","💯","⭐","🏆","🚀","💎","⚡","🌹","😎","🤩","🥳","👌","💪","☀️","🌈","👀","💖","💔","🫡","🙌"];
+
+async function getAnnouncement(id) {
+  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=*`);
+  return rows?.[0] || null;
+}
+
 async function announcementMarkup(id) {
-  const stats = await getAnnouncementStats(id);
-  return Markup.inlineKeyboard([[
-    Markup.button.callback(`👍 ${stats.counts.like}`, `ann_react:${id}:like`),
-    Markup.button.callback(`❤️ ${stats.counts.heart}`, `ann_react:${id}:heart`),
-    Markup.button.callback(`😂 ${stats.counts.laugh}`, `ann_react:${id}:laugh`),
-    Markup.button.callback(`🔥 ${stats.counts.fire}`, `ann_react:${id}:fire`)
-  ], [Markup.button.callback(`💬 Comments (${stats.comments})`, `ann_comments:${id}`)]]);
+  const [stats, announcement] = await Promise.all([getAnnouncementStats(id), getAnnouncement(id)]);
+  const emojis = Array.isArray(announcement?.reaction_emojis) && announcement.reaction_emojis.length
+    ? announcement.reaction_emojis.slice(0, 8) : DEFAULT_ANNOUNCEMENT_EMOJIS;
+  const buttons = emojis.map((emoji, index) => Markup.button.callback(`${emoji} ${stats.counts[emoji] || 0}`, `ann_react:${id}:e${index}`));
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 4) rows.push(buttons.slice(i, i + 4));
+  rows.push([Markup.button.callback(`💬 Comments (${stats.comments})`, `ann_comments:${id}`)]);
+  return Markup.inlineKeyboard(rows);
 }
 
 async function refreshAnnouncementMessages(id) {
@@ -453,8 +462,7 @@ async function buildAnnouncementCommentsView(ctx, id) {
     `━━━━━━━━━━━━━━━━━━\n` +
     (commentLines.length ? commentLines.join("\n\n") : `<i>Abhi koi comment nahi hai. Discussion shuru karein!</i>`);
   const markup = Markup.inlineKeyboard([
-    [Markup.button.callback("✍️ Add comment", `ann_comment:${id}`)],
-    [Markup.button.callback("🔄 Refresh", `ann_comments:${id}`)]
+    [Markup.button.callback("✍️ Add comment", `ann_comment:${id}`)]
   ]);
   return { body, markup };
 }
@@ -805,9 +813,74 @@ async function processChannelChoice(ctx, session, text) {
   }
 }
 
-async function startAnnouncement(ctx) {
-  setSession(ctx, { action: "announcement_global" });
-  return ctx.reply("📣 Sabhi registered bot users ke liye announcement text bhejein. Cancel: /cancel");
+function announcementScopeFor(ctx, channel) { return channel ? { scope: "channel", channel_id: channel.id } : { scope: "global", channel_id: null }; }
+
+function announcementManagerKeyboard() {
+  return Markup.inlineKeyboard([
+    [Markup.button.callback("➕ 1. Create Post In Bot", "ann_manage:create")],
+    [Markup.button.callback("😀 2. Edit Emoji", "ann_manage:emoji")],
+    [Markup.button.callback("✏️ 3. Edit Post", "ann_manage:edit")],
+    [Markup.button.callback("🗑️ 4. Delete Post", "ann_manage:delete")]
+  ]);
+}
+
+async function startAnnouncement(ctx, channel = null) {
+  setSession(ctx, { action: "announcement_manager", channel: channel || null, admin: Boolean(channel) });
+  return ctx.reply(`📣 ANNOUNCEMENT MANAGER\n\nAudience: ${channel ? channel.channel_name + " ke users" : "Sabhi registered bot users"}\n\nAction select karein:`, announcementManagerKeyboard());
+}
+
+async function listManagedAnnouncements(ctx, mode, channel = null) {
+  const filter = channel ? `scope=eq.channel&channel_id=eq.${channel.id}` : "scope=eq.global";
+  const rows = await supabaseTable(`zyntra_announcements?select=id,message_text,created_at,reaction_emojis&${filter}&order=created_at.desc&limit=30`);
+  if (!rows?.length) return ctx.reply("Abhi koi announcement post nahi hai.", announcementManagerKeyboard());
+  const buttons = rows.map(a => {
+    const preview = String(a.message_text || "").replace(/\s+/g, " ").slice(0, 38);
+    return [Markup.button.callback(`#${a.id} · ${preview || "Post"}`, `ann_pick:${mode}:${a.id}`)];
+  });
+  buttons.push([Markup.button.callback("⬅️ Back", "ann_manage:back")]);
+  return ctx.reply(`📋 ${mode === "edit" ? "Edit" : mode === "emoji" ? "Edit Emoji" : "Delete"} ke liye post select karein:`, Markup.inlineKeyboard(buttons));
+}
+
+async function ensureAnnouncementManager(ctx, announcement) {
+  if (!announcement) return false;
+  if (isOwner(ctx)) return announcement.scope === "global";
+  const active = getSession(ctx);
+  if (!active?.admin || !active.channel || announcement.scope !== "channel" || Number(announcement.channel_id) !== Number(active.channel.id)) return false;
+  return true;
+}
+
+async function showEmojiEditor(ctx, id) {
+  const a = await getAnnouncement(id);
+  if (!await ensureAnnouncementManager(ctx, a)) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
+  const selected = Array.isArray(a.reaction_emojis) && a.reaction_emojis.length ? a.reaction_emojis : DEFAULT_ANNOUNCEMENT_EMOJIS;
+  const rows = [];
+  for (let i = 0; i < EMOJI_CHOICES.length; i += 6) rows.push(EMOJI_CHOICES.slice(i, i + 6).map((emoji, j) => Markup.button.callback(`${selected.includes(emoji) ? "✅" : "➕"}${emoji}`, `ann_emoji_toggle:${id}:${i+j}`)));
+  rows.push([Markup.button.callback("➕ Add custom emoji", `ann_emoji_remove:${id}`)]);
+  rows.push([Markup.button.callback("⬅️ Back", "ann_manage:emoji")]);
+  return ctx.reply(`😀 Post #${id} ke reaction emojis select karein. ✅ = already added. Maximum 8 emojis.`, Markup.inlineKeyboard(rows));
+}
+
+async function updateAnnouncementText(id, text) {
+  await supabaseTable(`zyntra_announcements?id=eq.${id}`, { method: "PATCH", body: { message_text: text } });
+  const deliveries = await supabaseTable(`zyntra_announcement_deliveries?select=chat_id,message_id&announcement_id=eq.${id}`);
+  let updated = 0, failed = 0;
+  for (const item of deliveries || []) {
+    try { await bot.telegram.editMessageText(item.chat_id, Number(item.message_id), undefined, text, { ...(await announcementMarkup(id)) }); updated++; }
+    catch (e) { failed++; }
+  }
+  return { updated, failed };
+}
+
+async function deleteAnnouncementEverywhere(id) {
+  const deliveries = await supabaseTable(`zyntra_announcement_deliveries?select=chat_id,message_id&announcement_id=eq.${id}`);
+  let deleted = 0, failed = 0;
+  for (const item of deliveries || []) {
+    try { await bot.telegram.deleteMessage(item.chat_id, Number(item.message_id)); deleted++; }
+    catch (e) { failed++; }
+  }
+  // Related comments, reactions and deliveries are removed by ON DELETE CASCADE.
+  await supabaseTable(`zyntra_announcements?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" });
+  return { deleted, failed };
 }
 
 async function publishAnnouncement(ctx, text, channel = null) {
@@ -857,7 +930,7 @@ async function processAnnouncement(ctx, session, text) {
 
 async function processAnnouncementComment(ctx, session, text) {
   const id = Number(session.announcementId);
-  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id`);
+  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,reaction_emojis`);
   const announcement = rows?.[0];
   if (!announcement) { sessions.delete(String(ctx.from.id)); return ctx.reply("Ye announcement available nahi hai."); }
   if (announcement.scope === "channel") {
@@ -1408,13 +1481,81 @@ bot.command("cancel", async ctx => {
   );
 });
 
-bot.action(/^ann_react:(\d+):(like|heart|laugh|fire)$/, async ctx => {
+bot.action(/^ann_manage:(create|emoji|edit|delete|back)$/, async ctx => {
+  const action = ctx.match[1];
+  const session = getSession(ctx) || {};
+  const channel = isOwner(ctx) ? null : session.channel;
+  if (!isOwner(ctx) && (!session.admin || !channel)) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
+  await ctx.answerCbQuery();
+  if (action === "back") return ctx.reply("📣 ANNOUNCEMENT MANAGER", announcementManagerKeyboard());
+  if (action === "create") {
+    setSession(ctx, { action: channel ? "admin_announcement" : "announcement_global", channel, admin: Boolean(channel) });
+    return ctx.reply("📣 Announcement message bhejein. Create ka existing format same rahega. Cancel: /cancel");
+  }
+  return listManagedAnnouncements(ctx, action, channel);
+});
+
+bot.action(/^ann_pick:(edit|emoji|delete):(\d+)$/, async ctx => {
+  const mode = ctx.match[1], id = Number(ctx.match[2]);
+  const a = await getAnnouncement(id);
+  if (!a) return ctx.answerCbQuery("Post nahi mila.", { show_alert: true });
+  const session = getSession(ctx) || {};
+  const allowed = isOwner(ctx) ? a.scope === "global" : Boolean(session.admin && session.channel && a.scope === "channel" && Number(a.channel_id) === Number(session.channel.id));
+  if (!allowed) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
+  await ctx.answerCbQuery();
+  if (mode === "edit") {
+    setSession(ctx, { action: "announcement_edit_text", announcementId: id, channel: session.channel, admin: session.admin });
+    return ctx.reply(`✏️ Post #${id} ka corrected message bhejein. Cancel: /cancel\n\nCurrent post:\n${a.message_text}`);
+  }
+  if (mode === "emoji") return showEmojiEditor(ctx, id);
+  return ctx.reply(`⚠️ Kya aap post #${id} ko sabhi users ke chats se delete karna chahte hain? Iske comments aur reactions ka data bhi delete hoga.`, Markup.inlineKeyboard([[Markup.button.callback("🗑️ Confirm Delete", `ann_delete_confirm:${id}`)], [Markup.button.callback("Cancel", "ann_manage:back")]]));
+});
+
+bot.action(/^ann_emoji_toggle:(\d+):(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]), index = Number(ctx.match[2]), emoji = EMOJI_CHOICES[index];
+  const a = await getAnnouncement(id); const session = getSession(ctx) || {};
+  const allowed = isOwner(ctx) ? a?.scope === "global" : Boolean(session.admin && session.channel && a?.scope === "channel" && Number(a.channel_id) === Number(session.channel.id));
+  if (!allowed || !emoji) return ctx.answerCbQuery("Permission/emoji error", { show_alert: true });
+  let selected = Array.isArray(a.reaction_emojis) && a.reaction_emojis.length ? [...a.reaction_emojis] : [...DEFAULT_ANNOUNCEMENT_EMOJIS];
+  if (selected.includes(emoji)) selected = selected.filter(x => x !== emoji);
+  else if (selected.length < 8) selected.push(emoji);
+  else return ctx.answerCbQuery("Maximum 8 emojis.", { show_alert: true });
+  if (!selected.length) return ctx.answerCbQuery("Kam se kam ek emoji rehna chahiye.", { show_alert: true });
+  await supabaseTable(`zyntra_announcements?id=eq.${id}`, { method: "PATCH", body: { reaction_emojis: selected } });
+  await refreshAnnouncementMessages(id);
+  await ctx.answerCbQuery("Emoji options update ho gaye.");
+  return showEmojiEditor(ctx, id);
+});
+
+bot.action(/^ann_emoji_remove:(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]); const a = await getAnnouncement(id); const session = getSession(ctx) || {};
+  const allowed = isOwner(ctx) ? a?.scope === "global" : Boolean(session.admin && session.channel && a?.scope === "channel" && Number(a.channel_id) === Number(session.channel.id));
+  if (!allowed) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
+  setSession(ctx, { action: "announcement_add_emoji", announcementId: id, channel: session.channel, admin: session.admin });
+  await ctx.answerCbQuery();
+  return ctx.reply("➕ Add karne ke liye ek emoji bhejein. Existing emojis remove karne ke liye unke ✅ button ko dabayein. Cancel: /cancel");
+});
+
+bot.action(/^ann_delete_confirm:(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]); const a = await getAnnouncement(id); const session = getSession(ctx) || {};
+  const allowed = isOwner(ctx) ? a?.scope === "global" : Boolean(session.admin && session.channel && a?.scope === "channel" && Number(a.channel_id) === Number(session.channel.id));
+  if (!allowed) return ctx.answerCbQuery("Permission nahi hai.", { show_alert: true });
+  await ctx.answerCbQuery("Deleting...");
+  const result = await deleteAnnouncementEverywhere(id);
+  return ctx.reply(`🗑️ Post #${id} database se delete kar diya.\nTelegram messages deleted: ${result.deleted}\nMessages not deleted: ${result.failed}\nNote: Telegram 48 ghante se purane messages delete karne nahi deta.`);
+});
+
+bot.action(/^ann_react:(\d+):(e\d+|like|heart|laugh|fire)$/, async ctx => {
   const id = Number(ctx.match[1]);
-  const reaction = ctx.match[2];
+  const rawReaction = ctx.match[2];
+  const emojiIndex = rawReaction.startsWith("e") ? Number(rawReaction.slice(1)) : ({ like: 0, heart: 1, laugh: 2, fire: 3 }[rawReaction]);
   try {
-    const announcementRows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id`);
+    const announcementRows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,reaction_emojis`);
     const announcement = announcementRows?.[0];
     if (!announcement) return ctx.answerCbQuery("Announcement nahi mila.", { show_alert: true });
+    const emojis = Array.isArray(announcement.reaction_emojis) && announcement.reaction_emojis.length ? announcement.reaction_emojis : DEFAULT_ANNOUNCEMENT_EMOJIS;
+    const reaction = emojis[emojiIndex];
+    if (!reaction) return ctx.answerCbQuery("Emoji option available nahi hai.", { show_alert: true });
     if (announcement.scope === "channel") {
       const membership = await supabaseTable(`zyntra_user_channels?select=telegram_id&telegram_id=eq.${ctx.from.id}&channel_id=eq.${announcement.channel_id}`);
       if (!membership?.length) return ctx.answerCbQuery("Ye channel announcement aapke liye nahi hai.", { show_alert: true });
@@ -1442,7 +1583,7 @@ bot.action(/^ann_comments:(\d+)$/, async ctx => {
 
 bot.action(/^ann_comment:(\d+)$/, async ctx => {
   const id = Number(ctx.match[1]);
-  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id`);
+  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,reaction_emojis`);
   const a = rows?.[0];
   if (!a) return ctx.answerCbQuery("Announcement nahi mila.", { show_alert: true });
   if (a.scope === "channel") {
@@ -2005,6 +2146,25 @@ bot.on("text", async ctx => {
       if (session.action === "announcement_global" && !isOwner(ctx)) return ctx.reply("Owner only.");
       return processAnnouncement(ctx, session, text);
     }
+    if (session.action === "announcement_edit_text") {
+      sessions.delete(String(ctx.from.id));
+      const a = await getAnnouncement(session.announcementId);
+      if (!await ensureAnnouncementManager(ctx, a)) return ctx.reply("Permission nahi hai.");
+      const result = await updateAnnouncementText(session.announcementId, text);
+      return ctx.reply(`✅ Post #${session.announcementId} edit ho gaya.\nUpdated: ${result.updated}\nFailed: ${result.failed}`);
+    }
+    if (session.action === "announcement_add_emoji") {
+      sessions.delete(String(ctx.from.id));
+      const a = await getAnnouncement(session.announcementId);
+      if (!await ensureAnnouncementManager(ctx, a)) return ctx.reply("Permission nahi hai.");
+      const emoji = [...text.trim()][0];
+      if (!emoji) return ctx.reply("Valid emoji bhejein.");
+      const current = Array.isArray(a.reaction_emojis) && a.reaction_emojis.length ? a.reaction_emojis : DEFAULT_ANNOUNCEMENT_EMOJIS;
+      if (current.length >= 8) return ctx.reply("Maximum 8 reaction emojis allowed hain.");
+      if (!current.includes(emoji)) await supabaseTable(`zyntra_announcements?id=eq.${session.announcementId}`, { method: "PATCH", body: { reaction_emojis: [...current, emoji] } });
+      await refreshAnnouncementMessages(session.announcementId);
+      return ctx.reply("✅ Emoji add ho gaya.");
+    }
     if (session.action === "announcement_comment") return processAnnouncementComment(ctx, session, text);
 
     if (session.action === "admin_scanner") {
@@ -2222,15 +2382,8 @@ bot.on("text", async ctx => {
       }
 
       if (key === "Announcement") {
-        setSession(ctx, {
-          action: "admin_announcement",
-          channel: active.channel,
-          admin: true
-        });
-
-        return ctx.reply(
-          "Announcement message bhejein. Cancel: /cancel"
-        );
+        setSession(ctx, { action: "announcement_manager", channel: active.channel, admin: true });
+        return startAnnouncement(ctx, active.channel);
       }
 
       if (key === "Manage Scanners") {
