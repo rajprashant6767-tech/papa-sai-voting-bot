@@ -50,6 +50,8 @@ const bot = new Telegraf(BOT_TOKEN, {
 });
 const sessions = new Map();
 let botInfo = null;
+const ownerSettingsCache = { maintenance_mode: false };
+const BOT_STARTED_AT = Date.now();
 
 // Show elapsed processing time only while an update is genuinely running.
 // The status appears after a short delay, advances in real seconds, and is
@@ -58,6 +60,15 @@ bot.use(async (ctx, next) => {
   const chatId = ctx.chat?.id || ctx.callbackQuery?.message?.chat?.id;
   const hasUserUpdate = Boolean(ctx.from && (ctx.message || ctx.callbackQuery));
   if (!chatId || !hasUserUpdate) return next();
+
+  // Owner-controlled maintenance mode: owner retains full access.
+  if (ownerSettingsCache.maintenance_mode && !isOwner(ctx)) {
+    if (ctx.callbackQuery) return ctx.answerCbQuery("Bot maintenance mode mein hai. Thodi der baad try karein.", { show_alert: true }).catch(() => {});
+    return ctx.reply("🛠️ Bot abhi maintenance mode mein hai. Kripya baad mein try karein.").catch(() => {});
+  }
+
+  // Activity log stores action metadata only; it never stores message contents.
+  void logActivity(ctx, ctx.callbackQuery ? "button_click" : "message_received").catch(() => {});
 
   let statusMessage = null;
   let stopped = false;
@@ -152,6 +163,206 @@ async function supabaseTable(path, options = {}) {
   }
 
   return body ? JSON.parse(body) : null;
+}
+
+async function supabaseCount(table, filters = "") {
+  const query = `${table}?select=*&${filters ? filters + "&" : ""}limit=1`;
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/${query}`, {
+    method: "GET",
+    headers: {
+      apikey: SUPABASE_SECRET_KEY,
+      Authorization: `Bearer ${SUPABASE_SECRET_KEY}`,
+      Prefer: "count=exact",
+      Range: "0-0"
+    }
+  });
+  if (!response.ok) throw new Error(`COUNT_${table}_FAILED`);
+  const range = response.headers.get("content-range") || "";
+  const total = Number(range.split("/").pop());
+  return Number.isFinite(total) ? total : 0;
+}
+
+async function logActivity(ctx, eventType, details = {}) {
+  if (!ctx?.from) return;
+  const session = getSession(ctx) || {};
+  // Keep last-seen profile data current whenever the user interacts.
+  await supabaseTable("zyntra_bot_users?on_conflict=telegram_id", {
+    method: "POST",
+    prefer: "resolution=merge-duplicates,return=minimal",
+    body: [{
+      telegram_id: String(ctx.from.id),
+      username: ctx.from.username || null,
+      display_name: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ") || null,
+      updated_at: new Date().toISOString()
+    }]
+  });
+  await supabaseTable("zyntra_activity_logs", {
+    method: "POST",
+    prefer: "return=minimal",
+    body: [{
+      telegram_id: String(ctx.from.id),
+      username: ctx.from.username || null,
+      display_name: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ") || null,
+      event_type: String(eventType).slice(0, 80),
+      channel_id: session.channel?.id || null,
+      details: details && typeof details === "object" ? details : {}
+    }]
+  });
+}
+
+async function getOwnerSetting(key, fallback = null) {
+  const rows = await supabaseTable(`zyntra_bot_settings?select=setting_value&setting_key=eq.${encodeURIComponent(key)}&limit=1`);
+  return rows?.[0]?.setting_value ?? fallback;
+}
+
+async function setOwnerSetting(key, value) {
+  await supabaseTable("zyntra_bot_settings?on_conflict=setting_key", {
+    method: "POST",
+    prefer: "resolution=merge-duplicates,return=minimal",
+    body: [{ setting_key: key, setting_value: value, updated_at: new Date().toISOString() }]
+  });
+}
+
+async function loadOwnerSettings() {
+  try { ownerSettingsCache.maintenance_mode = Boolean(await getOwnerSetting("maintenance_mode", false)); }
+  catch (e) { console.warn("Owner settings load skipped:", e.message); }
+}
+
+function formatDate(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
+}
+
+async function showOwnerStatus(ctx) {
+  const [me, webhook, users, channels, db] = await Promise.all([
+    bot.telegram.getMe(), bot.telegram.getWebhookInfo(),
+    supabaseCount("zyntra_bot_users"), supabaseCount("bot_channels"),
+    supabaseTable("zyntra_bot_users?select=telegram_id&limit=1").then(() => true).catch(() => false)
+  ]);
+  const uptime = Math.max(0, Math.floor((Date.now() - BOT_STARTED_AT) / 1000));
+  const uptimeText = `${Math.floor(uptime / 86400)}d ${Math.floor((uptime % 86400) / 3600)}h ${Math.floor((uptime % 3600) / 60)}m`;
+  return ctx.reply(
+    `🤖 ${BOT_NAME} — BOT STATUS\n\nUsername: @${me.username}\nRuntime: ${uptimeText}\nWebhook: ${webhook.url ? "🟢 Active" : "🔴 Inactive"}\nPending updates: ${webhook.pending_update_count || 0}\nDatabase: ${db ? "🟢 Connected" : "🔴 Error"}\nTotal users: ${users}\nTotal channels: ${channels}\nMaintenance: ${ownerSettingsCache.maintenance_mode ? "ON" : "OFF"}`,
+    ownerKeyboard()
+  );
+}
+
+async function showOwnerUsers(ctx, page = 0) {
+  const limit = 10, offset = Math.max(0, page) * limit;
+  const [users, total] = await Promise.all([
+    supabaseTable(`zyntra_bot_users?select=telegram_id,username,display_name,updated_at&order=updated_at.desc&limit=${limit}&offset=${offset}`),
+    supabaseCount("zyntra_bot_users")
+  ]);
+  const rows = (users || []).map(u => [Markup.button.callback(
+    `${u.display_name || u.username || u.telegram_id} · ${u.telegram_id}`.slice(0, 60),
+    `owner_user:${u.telegram_id}`
+  )]);
+  const nav = [];
+  if (page > 0) nav.push(Markup.button.callback("⬅️ Previous", `owner_users:${page - 1}`));
+  if (offset + limit < total) nav.push(Markup.button.callback("Next ➡️", `owner_users:${page + 1}`));
+  if (nav.length) rows.push(nav);
+  rows.push([Markup.button.callback("↻ Refresh", `owner_users:${page}`)]);
+  return ctx.reply(`👥 USER MANAGEMENT\nTotal users: ${total}\nPage: ${page + 1}\n\n${(users || []).map((u, i) => `${offset + i + 1}. ${u.display_name || "Name unavailable"}\n   ${u.username ? "@" + u.username + " · " : ""}ID: ${u.telegram_id}\n   Last seen: ${formatDate(u.updated_at)}`).join("\n\n") || "No users found."}`, Markup.inlineKeyboard(rows));
+}
+
+async function showOwnerUserDetail(ctx, telegramId) {
+  const [users, memberships, deposits, ledger] = await Promise.all([
+    supabaseTable(`zyntra_bot_users?select=*&telegram_id=eq.${encodeURIComponent(telegramId)}&limit=1`),
+    supabaseTable(`zyntra_user_channels?select=channel_id,updated_at&telegram_id=eq.${encodeURIComponent(telegramId)}&order=updated_at.desc`),
+    supabaseTable(`zyntra_deposit_requests?select=id,amount,status,channel_name,created_at,transaction_id&telegram_id=eq.${encodeURIComponent(telegramId)}&order=created_at.desc&limit=20`),
+    supabaseTable(`zyntra_wallet_ledger?select=amount,entry_type,channel_id,created_at,note&telegram_id=eq.${encodeURIComponent(telegramId)}&order=created_at.desc&limit=20`)
+  ]);
+  const u = users?.[0];
+  if (!u) return ctx.reply("User record nahi mila.", ownerKeyboard());
+  const channels = await loadOwnerChannels();
+  const channelNames = (memberships || []).map(m => channels.find(c => Number(c.id) === Number(m.channel_id))?.channel_name || `Channel #${m.channel_id}`);
+  const approved = (deposits || []).filter(d => d.status === "approved");
+  const approvedTotal = approved.reduce((sum, d) => sum + Number(d.amount || 0), 0);
+  const ledgerBalance = (ledger || []).reduce((sum, x) => sum + Number(x.amount || 0), 0);
+  const depositLines = (deposits || []).slice(0, 8).map(d => `#${d.id} · ₹${Number(d.amount).toFixed(2)} · ${d.status} · ${d.channel_name} · ${formatDate(d.created_at)}`).join("\n") || "No payment records";
+  return ctx.reply(`👤 USER DETAILS\n\nName: ${u.display_name || "—"}\nUsername: ${u.username ? "@" + u.username : "—"}\nTelegram ID: ${u.telegram_id}\nLast activity: ${formatDate(u.updated_at)}\n\nChannels (${channelNames.length}):\n${channelNames.join("\n") || "None"}\n\nApproved payments (last 20): ${approved.length} · ₹${approvedTotal.toFixed(2)}\nLedger net (last 20 entries): ₹${ledgerBalance.toFixed(2)}\n\nRecent payment requests:\n${depositLines}`, Markup.inlineKeyboard([[Markup.button.callback("⬅️ Back to Users", "owner_users:0")]]));
+}
+
+async function showOwnerPayments(ctx, page = 0) {
+  const limit = 10, offset = Math.max(0, page) * limit;
+  const [rows, total] = await Promise.all([
+    supabaseTable(`zyntra_deposit_requests?select=id,telegram_id,username,display_name,channel_name,amount,transaction_id,reviewed_by,reviewed_at,created_at&status=eq.approved&order=reviewed_at.desc.nullslast&limit=${limit}&offset=${offset}`),
+    supabaseCount("zyntra_deposit_requests", "status=eq.approved")
+  ]);
+  const buttons = (rows || []).map(r => [Markup.button.callback(`₹${Number(r.amount).toFixed(2)} · ${r.display_name || r.telegram_id} · #${r.id}`.slice(0, 60), `owner_payment:${r.id}`)]);
+  const nav = [];
+  if (page > 0) nav.push(Markup.button.callback("⬅️ Previous", `owner_payments:${page - 1}`));
+  if (offset + limit < total) nav.push(Markup.button.callback("Next ➡️", `owner_payments:${page + 1}`));
+  if (nav.length) buttons.push(nav);
+  buttons.push([Markup.button.callback("↻ Refresh", `owner_payments:${page}`)]);
+  const body = (rows || []).map((r, i) => `${offset + i + 1}. ₹${Number(r.amount).toFixed(2)} · ${r.display_name || "User"} (ID ${r.telegram_id})\n   ${r.channel_name} · Request #${r.id}\n   UTR: ${r.transaction_id || "—"} · Approved: ${formatDate(r.reviewed_at)}`).join("\n\n") || "No approved payment records yet.";
+  return ctx.reply(`💳 PAYMENT RECORDS — APPROVED\nTotal approved: ${total}\nPage: ${page + 1}\n\n${body}`, Markup.inlineKeyboard(buttons));
+}
+
+async function showOwnerPaymentDetail(ctx, requestId) {
+  const rows = await supabaseTable(`zyntra_deposit_requests?select=id,telegram_id,username,display_name,channel_name,amount,transaction_id,status,reviewed_by,reviewed_at,created_at&status=eq.approved&id=eq.${requestId}&limit=1`);
+  const r = rows?.[0];
+  if (!r) return ctx.reply("Approved payment record nahi mila.", ownerKeyboard());
+  return ctx.reply(`💳 APPROVED PAYMENT #${r.id}\n\nUser: ${r.display_name || "—"}\nUsername: ${r.username ? "@" + r.username : "—"}\nTelegram ID: ${r.telegram_id}\nChannel: ${r.channel_name}\nAmount: ₹${Number(r.amount).toFixed(2)}\nTransaction ID: ${r.transaction_id || "—"}\nSubmitted: ${formatDate(r.created_at)}\nApproved: ${formatDate(r.reviewed_at)}\nApproved by: ${r.reviewed_by || "—"}`, Markup.inlineKeyboard([[Markup.button.callback("⬅️ Back to Payments", "owner_payments:0")]]));
+}
+
+async function showOwnerBroadcasts(ctx, page = 0) {
+  const limit = 10, offset = Math.max(0, page) * limit;
+  const [rows, total] = await Promise.all([
+    supabaseTable(`zyntra_announcements?select=id,scope,channel_name,message_text,created_at,created_by&order=created_at.desc&limit=${limit}&offset=${offset}`),
+    supabaseCount("zyntra_announcements")
+  ]);
+  const buttons = (rows || []).map(r => [Markup.button.callback(`#${r.id} · ${(r.message_text || "").replace(/\s+/g, " ").slice(0, 42)}`, `owner_broadcast:${r.id}`)]);
+  const nav = [];
+  if (page > 0) nav.push(Markup.button.callback("⬅️ Previous", `owner_broadcasts:${page - 1}`));
+  if (offset + limit < total) nav.push(Markup.button.callback("Next ➡️", `owner_broadcasts:${page + 1}`));
+  if (nav.length) buttons.push(nav);
+  buttons.push([Markup.button.callback("↻ Refresh", `owner_broadcasts:${page}`)]);
+  return ctx.reply(`📜 BROADCAST HISTORY\nTotal posts: ${total}\nPage: ${page + 1}\n\n${(rows || []).map(r => `#${r.id} · ${r.scope === "global" ? "GLOBAL" : r.channel_name || "CHANNEL"} · ${formatDate(r.created_at)}\n${String(r.message_text || "").replace(/\s+/g, " ").slice(0, 110)}`).join("\n\n") || "No broadcast history."}`, Markup.inlineKeyboard(buttons));
+}
+
+async function showOwnerBroadcastDetail(ctx, id) {
+  const rows = await supabaseTable(`zyntra_announcements?select=id,scope,channel_name,message_text,created_at,created_by,auto_delete_at& id=eq.${id}&limit=1`.replace("& ", "&"));
+  const r = rows?.[0];
+  if (!r) return ctx.reply("Broadcast record nahi mila.", ownerKeyboard());
+  return ctx.reply(`📢 BROADCAST #${r.id}\n\nType: ${r.scope}\nChannel: ${r.channel_name || "All users"}\nCreated: ${formatDate(r.created_at)}\nCreated by: ${r.created_by}\nAuto delete: ${formatDate(r.auto_delete_at)}\n\n${String(r.message_text || "").slice(0, 2500)}`, Markup.inlineKeyboard([[Markup.button.callback("⬅️ Back to History", "owner_broadcasts:0")]]));
+}
+
+async function showOwnerActivityLogs(ctx, page = 0) {
+  const limit = 15, offset = Math.max(0, page) * limit;
+  const [rows, total] = await Promise.all([
+    supabaseTable(`zyntra_activity_logs?select=id,telegram_id,username,display_name,event_type,channel_id,details,created_at&order=created_at.desc&limit=${limit}&offset=${offset}`),
+    supabaseCount("zyntra_activity_logs")
+  ]);
+  const nav = [];
+  if (page > 0) nav.push(Markup.button.callback("⬅️ Previous", `owner_logs:${page - 1}`));
+  if (offset + limit < total) nav.push(Markup.button.callback("Next ➡️", `owner_logs:${page + 1}`));
+  const buttons = nav.length ? [nav] : [];
+  buttons.push([Markup.button.callback("↻ Refresh", `owner_logs:${page}`)]);
+  const body = (rows || []).map((r, i) => `${offset + i + 1}. ${r.event_type} · ${r.display_name || r.telegram_id} (${r.telegram_id})\n   ${r.username ? "@" + r.username + " · " : ""}Channel: ${r.channel_id || "—"} · ${formatDate(r.created_at)}`).join("\n\n") || "No activity recorded.";
+  return ctx.reply(`📋 ACTIVITY LOGS\nTotal events: ${total}\nPage: ${page + 1}\n\n${body}`, Markup.inlineKeyboard(buttons));
+}
+
+async function showOwnerReports(ctx) {
+  const [users, channels, approved, pending, rejected, broadcasts, comments, reactions] = await Promise.all([
+    supabaseCount("zyntra_bot_users"), supabaseCount("bot_channels"),
+    supabaseCount("zyntra_deposit_requests", "status=eq.approved"),
+    supabaseCount("zyntra_deposit_requests", "status=eq.pending"),
+    supabaseCount("zyntra_deposit_requests", "status=eq.rejected"),
+    supabaseCount("zyntra_announcements"), supabaseCount("zyntra_announcement_comments"),
+    supabaseCount("zyntra_announcement_reactions")
+  ]);
+  return ctx.reply(`📊 BOT REPORTS\n\n👥 Total users: ${users}\n📢 Total channels: ${channels}\n📣 Total announcements: ${broadcasts}\n💬 Total comments: ${comments}\n❤️ Total reactions: ${reactions}\n\n💳 PAYMENT SUMMARY\nApproved: ${approved}\nPending: ${pending}\nRejected: ${rejected}\n\nReport generated: ${formatDate(new Date().toISOString())}`, Markup.inlineKeyboard([[Markup.button.callback("↻ Refresh Reports", "owner_reports")]]));
+}
+
+async function showOwnerSettings(ctx) {
+  const me = await bot.telegram.getMe();
+  const webhook = await bot.telegram.getWebhookInfo();
+  return ctx.reply(`🛠️ BOT SETTINGS\n\nBot: @${me.username}\nOwner Telegram ID: ${OWNER_ID}\nWebhook: ${webhook.url ? "Active" : "Inactive"}\nMaintenance mode: ${ownerSettingsCache.maintenance_mode ? "🟢 ON" : "⚪ OFF"}\n\nMaintenance ON karne par owner ke alawa sabhi users aur channel admins ko temporary maintenance message milega.`, Markup.inlineKeyboard([
+    [Markup.button.callback(ownerSettingsCache.maintenance_mode ? "🔴 Turn Maintenance OFF" : "🟠 Turn Maintenance ON", "owner_maintenance_toggle")],
+    [Markup.button.callback("↻ Refresh Settings", "owner_settings")]
+  ]));
 }
 
 const BUTTONS = {
@@ -1576,6 +1787,81 @@ bot.action(/^dep_reject:(\d+)$/, async ctx => {
 // ---------------- END DEPOSIT MODULE ----------------
 
 
+// ---------------- OWNER MANAGEMENT MODULE CALLBACKS ----------------
+async function ownerOnlyCallback(ctx) {
+  if (!isOwner(ctx)) { await ctx.answerCbQuery("Owner only", { show_alert: true }); return false; }
+  return true;
+}
+
+bot.action(/^owner_users:(\d+)$/, async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  try { return await showOwnerUsers(ctx, Number(ctx.match[1])); }
+  catch (e) { console.error("Owner users:", e); return ctx.reply("User list load nahi hui. SQL migration check karein.", ownerKeyboard()); }
+});
+bot.action(/^owner_user:(\d+)$/, async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  try { return await showOwnerUserDetail(ctx, ctx.match[1]); }
+  catch (e) { console.error("Owner user detail:", e); return ctx.reply("User details load nahi hui.", ownerKeyboard()); }
+});
+bot.action(/^owner_payments:(\d+)$/, async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  try { return await showOwnerPayments(ctx, Number(ctx.match[1])); }
+  catch (e) { console.error("Owner payments:", e); return ctx.reply("Payment records load nahi hue.", ownerKeyboard()); }
+});
+bot.action(/^owner_payment:(\d+)$/, async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  try { return await showOwnerPaymentDetail(ctx, ctx.match[1]); }
+  catch (e) { console.error("Owner payment detail:", e); return ctx.reply("Payment detail load nahi hui.", ownerKeyboard()); }
+});
+bot.action(/^owner_broadcasts:(\d+)$/, async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  try { return await showOwnerBroadcasts(ctx, Number(ctx.match[1])); }
+  catch (e) { console.error("Owner broadcasts:", e); return ctx.reply("Broadcast history load nahi hui.", ownerKeyboard()); }
+});
+bot.action(/^owner_broadcast:(\d+)$/, async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  try { return await showOwnerBroadcastDetail(ctx, ctx.match[1]); }
+  catch (e) { console.error("Owner broadcast detail:", e); return ctx.reply("Broadcast detail load nahi hui.", ownerKeyboard()); }
+});
+bot.action(/^owner_logs:(\d+)$/, async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  try { return await showOwnerActivityLogs(ctx, Number(ctx.match[1])); }
+  catch (e) { console.error("Owner logs:", e); return ctx.reply("Activity logs load nahi hue.", ownerKeyboard()); }
+});
+bot.action("owner_reports", async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  try { return await showOwnerReports(ctx); }
+  catch (e) { console.error("Owner reports:", e); return ctx.reply("Reports load nahi hui.", ownerKeyboard()); }
+});
+bot.action("owner_settings", async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  try { return await showOwnerSettings(ctx); }
+  catch (e) { console.error("Owner settings:", e); return ctx.reply("Settings load nahi hui.", ownerKeyboard()); }
+});
+bot.action("owner_maintenance_toggle", async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  try {
+    const next = !ownerSettingsCache.maintenance_mode;
+    await setOwnerSetting("maintenance_mode", next);
+    ownerSettingsCache.maintenance_mode = next;
+    await ctx.answerCbQuery(next ? "Maintenance ON" : "Maintenance OFF");
+    return showOwnerSettings(ctx);
+  } catch (e) {
+    console.error("Maintenance toggle:", e);
+    return ctx.answerCbQuery("Setting save nahi hui", { show_alert: true });
+  }
+});
+// ---------------- END OWNER MANAGEMENT MODULE CALLBACKS ----------------
+
 bot.start(showMainMenu);
 bot.command("menu", showMainMenu);
 
@@ -2502,26 +2788,13 @@ bot.on("text", async ctx => {
         return startAnnouncement(ctx);
       }
 
-      if (key === "Bot Status") {
-        const me = await bot.telegram.getMe();
-        const wh = await bot.telegram.getWebhookInfo();
-
-        return ctx.reply(
-          `🤖 ${BOT_NAME} STATUS\n\nUsername: @${me.username}\nWebhook: ${wh.url ? "Active" : "Inactive"}\nPending Updates: ${wh.pending_update_count || 0}`,
-          ownerKeyboard()
-        );
-      }
-
-      if (
-        Object.values(BUTTONS.owner)
-          .map(cleanButton)
-          .includes(key)
-      ) {
-        return ctx.reply(
-          "ℹ️ Ye module abhi active nahi hai. Is build mein sirf verified features enable hain.",
-          ownerKeyboard()
-        );
-      }
+      if (key === "Bot Status") return showOwnerStatus(ctx);
+      if (key === "Bot Settings") return showOwnerSettings(ctx);
+      if (key === "Reports") return showOwnerReports(ctx);
+      if (key === "Activity Logs") return showOwnerActivityLogs(ctx, 0);
+      if (key === "User Management") return showOwnerUsers(ctx, 0);
+      if (key === "Payment Records") return showOwnerPayments(ctx, 0);
+      if (key === "Broadcast History") return showOwnerBroadcasts(ctx, 0);
 
     } catch (e) {
       console.error(e);
@@ -2755,6 +3028,7 @@ const server = app.listen(PORT, async () => {
 
   try {
     botInfo = await bot.telegram.getMe();
+    await loadOwnerSettings();
 
     if (botInfo.username !== BOT_USERNAME) {
       throw new Error(`Username mismatch: @${botInfo.username}`);
