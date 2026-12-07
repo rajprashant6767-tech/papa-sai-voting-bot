@@ -365,6 +365,23 @@ async function showOwnerSettings(ctx) {
   ]));
 }
 
+async function showOwnerDeleteData(ctx) {
+  return ctx.reply("🧹 DELETE DATA\n\nChoose carefully. Channel connections/configurations will remain saved.\n\n1. Clear All Bot Data: deletes all ZYNTRA application records across every channel.\n2. Specific Channel Data: deletes only the selected channel's related records; the channel remains connected.", Markup.inlineKeyboard([
+    [Markup.button.callback("⚠️ Clear All Bot Data", "owner_delete_all_confirm")],
+    [Markup.button.callback("📢 Specific Channel Data", "owner_delete_channel_list")],
+    [Markup.button.callback("↩️ Back", "owner_delete_back")]
+  ]));
+}
+
+async function showOwnerDeleteChannelList(ctx) {
+  const channels = await loadOwnerChannels();
+  if (!channels.length) return ctx.reply("Koi connected channel nahi mila.", ownerKeyboard());
+  return ctx.reply("Jis channel ka data clear karna hai use select karein:", Markup.inlineKeyboard([
+    ...channels.map(c => [Markup.button.callback(`📢 ${String(c.channel_name).slice(0, 45)}`, `owner_delete_channel_confirm:${c.id}`)]),
+    [Markup.button.callback("↩️ Back", "owner_delete_menu")]
+  ]));
+}
+
 const BUTTONS = {
   owner: {
     addChannel: "➕ Add Channel",
@@ -384,7 +401,8 @@ const BUTTONS = {
     logs: "📋 Activity Logs",
     allUsers: "👥 User Management",
     payments: "💳 Payment Records",
-    history: "📜 Broadcast History"
+    history: "📜 Broadcast History",
+    deleteData: "🧹 Delete Data"
   },
 
   user: {
@@ -442,6 +460,7 @@ function ownerKeyboard() {
     [b.reports, b.logs],
     [b.allUsers, b.payments],
     [b.history],
+    [b.deleteData],
     ["↩️ Back to User Dashboard"]
   ]).resize();
 }
@@ -1793,6 +1812,62 @@ async function ownerOnlyCallback(ctx) {
   return true;
 }
 
+bot.action("owner_delete_menu", async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  return showOwnerDeleteData(ctx);
+});
+bot.action("owner_delete_back", async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  return ctx.reply("👑 Owner Panel", ownerKeyboard());
+});
+bot.action("owner_delete_channel_list", async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  try { return await showOwnerDeleteChannelList(ctx); }
+  catch (e) { console.error("Delete channel list:", e); return ctx.reply("Channel list load nahi hui.", ownerKeyboard()); }
+});
+bot.action("owner_delete_all_confirm", async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  return ctx.reply("🚨 FINAL WARNING\n\nAll channels ka ZYNTRA data permanently delete hoga. Channel connections/configuration remain rahengi. This cannot be undone.\n\nConfirm karne ke liye neeche button dabayein.", Markup.inlineKeyboard([
+    [Markup.button.callback("🗑️ YES, DELETE ALL DATA", "owner_delete_all_execute")],
+    [Markup.button.callback("❌ Cancel", "owner_delete_menu")]
+  ]));
+});
+bot.action("owner_delete_all_execute", async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery("Deleting data…");
+  try {
+    const result = await supabaseRpc("zyntra_clear_all_bot_data");
+    if (!result?.ok) throw new Error(result?.message || "DELETE_FAILED");
+    ownerSettingsCache.maintenance_mode = false;
+    return ctx.reply(`✅ All bot data cleared.\nChannels preserved: Yes\nTables processed: ${result.tables_processed || 0}`, ownerKeyboard());
+  } catch (e) { console.error("Clear all bot data:", e); return ctx.reply("❌ Data clear nahi hua. SQL migration aur database error check karein.", ownerKeyboard()); }
+});
+bot.action(/^owner_delete_channel_confirm:(\d+)$/, async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery();
+  const channels = await loadOwnerChannels();
+  const channel = channels.find(c => String(c.id) === String(ctx.match[1]));
+  if (!channel) return ctx.reply("Channel nahi mila ya ab connected nahi hai.", ownerKeyboard());
+  return ctx.reply(`🚨 FINAL WARNING\n\nChannel: ${channel.channel_name}\nIs channel ka saara related ZYNTRA data delete hoga. Channel connection/configuration aur doosre channels ka data safe rahega. This cannot be undone.`, Markup.inlineKeyboard([
+    [Markup.button.callback("🗑️ DELETE THIS CHANNEL DATA", `owner_delete_channel_execute:${channel.id}`)],
+    [Markup.button.callback("❌ Cancel", "owner_delete_channel_list")]
+  ]));
+});
+bot.action(/^owner_delete_channel_execute:(\d+)$/, async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  await ctx.answerCbQuery("Deleting channel data…");
+  try {
+    const channelId = Number(ctx.match[1]);
+    const result = await supabaseRpc("zyntra_delete_channel_data", { p_channel_id: channelId });
+    if (!result?.ok) throw new Error(result?.message || "DELETE_FAILED");
+    return ctx.reply(`✅ Selected channel data cleared.\nChannel ID: ${channelId}\nChannel connection preserved: Yes\nOther channels affected: No`, ownerKeyboard());
+  } catch (e) { console.error("Delete channel data:", e); return ctx.reply("❌ Channel data clear nahi hua. SQL migration aur database error check karein.", ownerKeyboard()); }
+});
+
 bot.action(/^owner_users:(\d+)$/, async ctx => {
   if (!(await ownerOnlyCallback(ctx))) return;
   await ctx.answerCbQuery();
@@ -2795,6 +2870,7 @@ bot.on("text", async ctx => {
       if (key === "User Management") return showOwnerUsers(ctx, 0);
       if (key === "Payment Records") return showOwnerPayments(ctx, 0);
       if (key === "Broadcast History") return showOwnerBroadcasts(ctx, 0);
+      if (key === "Delete Data") return showOwnerDeleteData(ctx);
 
     } catch (e) {
       console.error(e);
