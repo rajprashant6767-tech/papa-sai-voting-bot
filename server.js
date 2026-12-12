@@ -53,73 +53,24 @@ let botInfo = null;
 const ownerSettingsCache = { maintenance_mode: false };
 const BOT_STARTED_AT = Date.now();
 
-// Show elapsed processing time only while an update is genuinely running.
-// The status appears after a short delay, advances in real seconds, and is
-// retried for deletion so it does not remain stuck on "Processing".
+// Keep maintenance protection and activity logging, but do not send
+// temporary "Processing..." messages to users.
 bot.use(async (ctx, next) => {
-  const chatId = ctx.chat?.id || ctx.callbackQuery?.message?.chat?.id;
   const hasUserUpdate = Boolean(ctx.from && (ctx.message || ctx.callbackQuery));
-  if (!chatId || !hasUserUpdate) return next();
+  if (!hasUserUpdate) return next();
 
-  // Owner-controlled maintenance mode: owner retains full access.
   if (ownerSettingsCache.maintenance_mode && !isOwner(ctx)) {
-    if (ctx.callbackQuery) return ctx.answerCbQuery("Bot maintenance mode mein hai. Thodi der baad try karein.", { show_alert: true }).catch(() => {});
+    if (ctx.callbackQuery) {
+      return ctx.answerCbQuery(
+        "Bot maintenance mode mein hai. Thodi der baad try karein.",
+        { show_alert: true }
+      ).catch(() => {});
+    }
     return ctx.reply("🛠️ Bot abhi maintenance mode mein hai. Kripya baad mein try karein.").catch(() => {});
   }
 
-  // Activity log stores action metadata only; it never stores message contents.
   void logActivity(ctx, ctx.callbackQuery ? "button_click" : "message_received").catch(() => {});
-
-  let statusMessage = null;
-  let stopped = false;
-  const startedAt = Date.now();
-  let showTimer;
-  let tickTimer;
-  const elapsedText = () => `⏳ Processing... ${Math.max(1, Math.ceil((Date.now() - startedAt) / 1000))}s`;
-
-  const stop = async () => {
-    if (stopped) return;
-    stopped = true;
-    clearTimeout(showTimer);
-    clearInterval(tickTimer);
-    if (!statusMessage?.message_id) return;
-
-    let removed = false;
-    for (let attempt = 0; attempt < 3 && !removed; attempt++) {
-      try {
-        await ctx.telegram.deleteMessage(chatId, statusMessage.message_id);
-        removed = true;
-      } catch (error) {
-        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
-        else console.warn("Processing status delete failed:", error?.description || error?.message || error);
-      }
-    }
-    // If Telegram temporarily refuses deletion, replace the stale progress
-    // text with a neutral completed status rather than leaving it stuck.
-    if (!removed) {
-      await ctx.telegram.editMessageText(chatId, statusMessage.message_id, undefined, "✅ Completed").catch(() => {});
-    }
-  };
-
-  showTimer = setTimeout(async () => {
-    if (stopped) return;
-    try {
-      statusMessage = await ctx.telegram.sendMessage(chatId, elapsedText());
-      tickTimer = setInterval(async () => {
-        if (stopped || !statusMessage) return;
-        await ctx.telegram.editMessageText(chatId, statusMessage.message_id, undefined, elapsedText()).catch(() => {});
-      }, 1000);
-      tickTimer.unref?.();
-    } catch (_) {}
-  }, 900);
-  showTimer.unref?.();
-
-  for (const method of ['reply', 'replyWithPhoto', 'replyWithDocument', 'replyWithVideo', 'replyWithAnimation', 'editMessageText', 'editMessageCaption']) {
-    if (typeof ctx[method] !== 'function') continue;
-    const original = ctx[method].bind(ctx);
-    ctx[method] = async (...args) => { await stop(); return original(...args); };
-  }
-  try { await next(); } finally { await stop(); }
+  return next();
 });
 
 async function supabaseRpc(functionName, params = {}) {
@@ -2015,25 +1966,42 @@ async function updateContestPostCounts(contestId) {
     await bot.telegram.editMessageText(post.telegram_chat_id, Number(post.telegram_message_id), undefined, body, { parse_mode:'HTML', ...await contestVotingMarkup(contestId, person.id) }).catch(()=>{});
   }
 }
-async function publishContestWinner(contest, participant, totalVotes) {
+async function publishContestWinner(contest, participant, totalVotes, options = {}) {
   const channel = await refreshChannel(contest.channel_id);
   if (!channel) return;
+  const noWinner = Boolean(options.noWinner);
   const completedAt = new Date().toISOString();
-  const claimed = await supabaseTable(`zyntra_contests?id=eq.${Number(contest.id)}&status=in.(registration_open,voting_open)`, { method:'PATCH', body:{ status:'completed', registration_open:false, voting_open:false, completed_at:completedAt, winner_participant_id:participant?.id || null }});
+  const claimed = await supabaseTable(`zyntra_contests?id=eq.${Number(contest.id)}&status=in.(registration_open,voting_open)`, { method:'PATCH', body:{ status:'completed', registration_open:false, voting_open:false, completed_at:completedAt, winner_participant_id:noWinner ? null : (participant?.id || null) }});
   if (!claimed?.length) return;
-  const result = { contest_id:contest.id, channel_id:contest.channel_id, winner_participant_id:participant?.id || null, winner_name:participant?.participant_name || 'No winner', winner_telegram_id:participant?.telegram_id || null, total_votes:Number(totalVotes)||0, prize_details:contest.prize_details, prize_contact_username:contest.prize_contact_username, completed_at:completedAt };
+  const result = { contest_id:contest.id, channel_id:contest.channel_id, winner_participant_id:noWinner ? null : (participant?.id || null), winner_name:noWinner ? 'No Winner' : (participant?.participant_name || 'No Winner'), winner_telegram_id:noWinner ? null : (participant?.telegram_id || null), total_votes:Number(totalVotes)||0, prize_details:contest.prize_details, prize_contact_username:contest.prize_contact_username, completed_at:completedAt };
   await supabaseTable('zyntra_contest_results', { method:'POST', body:result });
   const link = contestChannelLink(channel);
-  const body = `🏆 <b>CONTEST COMPLETED!</b>\n\n🎉 <b>WINNER:</b> ${contestHtml(result.winner_name)}\n🗳️ <b>TOTAL VOTES:</b> ${result.total_votes}\n🎁 <b>PRIZE:</b> ${contestHtml(contest.prize_details)}\n\n📩 Prize collect karne ke liye DM karein: ${contestHtml(contest.prize_contact_username)}\n\n📢 <a href="${contestHtml(link)}">${contestHtml(channel.channel_name)}</a>`;
+  let body;
+  if (noWinner) {
+    const highestName = participant?.participant_name || 'Kisi participant ko vote nahi mila';
+    body = `⚠️ <b>CONTEST COMPLETED — NO WINNER</b> ⚠️\n\n📢 <b>OFFICIAL CONTEST RESULT</b>\n\nContest ki deadline samaapt ho gayi hai, lekin kisi participant ne required target complete nahi kiya. Isliye is contest mein koi winner declare nahi hua.\n\n🎯 <b>WINNER TARGET:</b> ${Number(contest.target_votes)} Votes\n👤 <b>HIGHEST VOTES:</b> ${contestHtml(highestName)}\n🗳️ <b>VOTES RECEIVED:</b> ${Number(totalVotes)||0}\n❌ <b>RESULT:</b> No Winner\n🎁 <b>PRIZE:</b> ${contestHtml(contest.prize_details)}\n\n🔒 Registration: CLOSED\n🔒 Voting: CLOSED\n\n🙏 Sabhi participants aur voters ka dhanyavaad.\n\n📢 <a href="${contestHtml(link)}">${contestHtml(channel.channel_name)}</a>`;
+  } else {
+    body = `🏆 <b>CONTEST COMPLETED!</b>\n\n🎉 <b>WINNER:</b> ${contestHtml(result.winner_name)}\n🗳️ <b>TOTAL VOTES:</b> ${result.total_votes}\n🎁 <b>PRIZE:</b> ${contestHtml(contest.prize_details)}\n\n📩 Prize collect karne ke liye DM karein: ${contestHtml(contest.prize_contact_username)}\n\n📢 <a href="${contestHtml(link)}">${contestHtml(channel.channel_name)}</a>`;
+  }
   const msg = await bot.telegram.sendMessage(channel.channel_id, body, { parse_mode:'HTML', disable_web_page_preview:true });
   await saveContestPost(contest, 'winner', msg);
 }
 async function completeContestAtDeadline(contest) {
   const counts = await getContestVoteCounts(contest.id);
   const participants = await supabaseTable(`zyntra_contest_participants?select=*&contest_id=eq.${Number(contest.id)}&is_active=eq.true`);
-  let winner = null, max = 0;
-  for (const p of participants || []) { const n = counts.get(String(p.id)) || 0; if (n > max) { max=n; winner=p; } }
-  await publishContestWinner(contest, winner, max);
+  let highestParticipant = null, max = 0;
+  for (const p of participants || []) {
+    const n = counts.get(String(p.id)) || 0;
+    if (n > max) { max=n; highestParticipant=p; }
+  }
+  const targetReached = max >= Number(contest.target_votes);
+  if (targetReached && highestParticipant) {
+    await publishContestWinner(contest, highestParticipant, max);
+  } else {
+    // Option A: deadline reached without target => close with no winner.
+    // The highest-vote participant and their vote count are still shown in the post.
+    await publishContestWinner(contest, highestParticipant, max, { noWinner:true });
+  }
 }
 async function processDueContestEnds() {
   try {
@@ -3201,25 +3169,16 @@ bot.on("text", async ctx => {
 
       if (key === "Channel Reports") return showChannelContestReport(ctx, active.channel);
       if (key === "User Management") {
-        return ctx.reply(
-          "ℹ️ Is module ka secure backend workflow abhi enable nahi hai.",
-          channelAdminKeyboard()
-        );
+        return ctx.reply("ℹ️ User Management module abhi enabled nahi hai.");
       }
     }
 
     if (key === "Register Now") {
-      return ctx.reply(
-        "📝 Registration filhaal OFF hai.",
-        active?.admin ? channelAdminKeyboard() : userKeyboard()
-      );
+      return ctx.reply("📝 Registration filhaal OFF hai.");
     }
 
     if (key === "Add Votes") {
-      return ctx.reply(
-        "ℹ️ Paid Votes aur betting features disabled hain.",
-        active?.admin ? channelAdminKeyboard() : userKeyboard()
-      );
+      return ctx.reply("ℹ️ Paid Add Votes disabled hain.");
     }
 
     if (
@@ -3227,17 +3186,16 @@ bot.on("text", async ctx => {
         .map(cleanButton)
         .includes(key)
     ) {
-      return ctx.reply(
-        "ℹ️ Ye user module abhi enabled nahi hai.",
-        active?.admin ? channelAdminKeyboard() : userKeyboard()
-      );
+      return ctx.reply("ℹ️ Ye user module abhi enabled nahi hai.");
     }
   }
 
-  return ctx.reply(
-    "Menu se option select karein.",
-    isOwner(ctx) ? ownerKeyboard() : userKeyboard()
-  );
+  const ownerMenuKeys = Object.values(BUTTONS.owner).map(cleanButton);
+  const adminMenuKeys = Object.values(BUTTONS.admin).map(cleanButton);
+  if (ownerMenuKeys.includes(key) || adminMenuKeys.includes(key)) {
+    return ctx.reply("ℹ️ Ye button/feature abhi enabled nahi hai. Isse koi panel automatically open nahi hoga.");
+  }
+  return ctx.reply("Menu se option select karein.");
 });
 
 /* Specific pause buttons toggle */
