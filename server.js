@@ -435,6 +435,7 @@ function channelAdminKeyboard() {
     [b.channel, b.switchChannel],
     [b.users, b.reports],
     [b.contests],
+    ["🗑️ Delete Post", "🔄 Refresh Post"],
     [b.announcement]
   ]).resize();
 }
@@ -1964,7 +1965,7 @@ async function renderContestRegistrationPost(contest) {
   if (!channel) throw new Error('CONTEST_CHANNEL_NOT_FOUND');
   const link = await contestChannelLink(channel);
   const botLink = contestBotLink(`contest_${contest.id}`);
-  const end = new Date(contest.end_at).toLocaleString('en-IN', { timeZone:'Asia/Kolkata' });
+  const end = new Date(contest.end_at).toLocaleString('en-IN', { timeZone:'Asia/Kolkata', hour12:true, hour:'2-digit', minute:'2-digit', day:'2-digit', month:'2-digit', year:'numeric' });
   const text = `🏆 <b>${contestHtml(contest.title)}</b>\n\n🎁 <b>PRIZE:</b> ${contestHtml(contest.prize_details)}\n🎯 <b>TARGET:</b> ${Number(contest.target_votes)} Votes\n⏰ <b>LAST DATE:</b> ${contestHtml(end)}\n\n📝 Register karne ke liye neeche button dabayein. Registration ke baad aapka voting post isi channel par publish hoga.\n\n📢 ${link ? `<a href="${contestHtml(link)}">Contest Channel</a>` : 'Contest channel link unavailable — admin invite permission check karein.'}\n🤖 <a href="${contestBotLink('menu')}">Bot</a>`;
   const message = await bot.telegram.sendMessage(channel.channel_id, text, { parse_mode:'HTML', ...Markup.inlineKeyboard([[Markup.button.url('📝 Register Now', botLink)]]) });
   await saveContestPost(contest, 'registration', message);
@@ -2104,30 +2105,59 @@ bot.action(/^contest_create:(\d+)$/, async ctx => {
   if (!channel) return ctx.answerCbQuery('Channel nahi mila.', { show_alert:true });
   return startContestWizard(ctx, channel);
 });
-bot.action(/^contest_delete:(\d+)$/, async ctx => {
-  const id=Number(ctx.match[1]), c=await getContest(id);
-  if (!c || !(await isChannelPaymentAdmin(ctx.from.id,c.channel_id))) return ctx.answerCbQuery('Permission nahi hai.',{show_alert:true});
+async function deleteActiveContest(ctx, contestId) {
+  const id=Number(contestId), c=await getContest(id);
+  if (!c || !(await isChannelPaymentAdmin(ctx.from.id,c.channel_id))) {
+    if (ctx.callbackQuery) return ctx.answerCbQuery('Permission nahi hai.',{show_alert:true});
+    return ctx.reply('❌ Permission nahi hai.');
+  }
+  if (!['registration_open','voting_open'].includes(c.status)) {
+    if (ctx.callbackQuery) return ctx.answerCbQuery('Active contest nahi mila.',{show_alert:true});
+    return ctx.reply('ℹ️ Active contest nahi mila.');
+  }
   const posts=await getContestPosts(id);
   const failed=await deleteContestPostsSafely(posts);
-  if(failed.length) return ctx.answerCbQuery(`${failed.length} post delete nahi hua. Bot ko channel mein delete messages permission dein aur dobara try karein.`,{show_alert:true});
+  if(failed.length) {
+    const msg=`${failed.length} post delete nahi hua. Bot ko channel mein Delete Messages permission dein aur dobara try karein.`;
+    if (ctx.callbackQuery) return ctx.answerCbQuery(msg,{show_alert:true});
+    return ctx.reply('❌ '+msg);
+  }
   await supabaseTable(`zyntra_contests?id=eq.${id}&status=in.(registration_open,voting_open)`,{method:'PATCH',body:{status:'cancelled',registration_open:false,voting_open:false}});
   await supabaseTable(`zyntra_contest_posts?contest_id=eq.${id}&is_current=eq.true`,{method:'PATCH',body:{is_current:false,deleted_at:new Date().toISOString()}});
-  await ctx.answerCbQuery('Contest deleted.');
-  return ctx.reply('✅ Contest posts delete ho gaye aur registration/voting stop ho gayi.');
-});
-bot.action(/^contest_refresh:(\d+)$/, async ctx => {
-  const id=Number(ctx.match[1]), c=await getContest(id);
-  if (!c || !(await isChannelPaymentAdmin(ctx.from.id,c.channel_id))) return ctx.answerCbQuery('Permission nahi hai.',{show_alert:true});
-  if (!['registration_open','voting_open'].includes(c.status)) return ctx.answerCbQuery('Contest active nahi hai.',{show_alert:true});
+  if (ctx.callbackQuery) { await ctx.answerCbQuery('Contest deleted.'); return ctx.reply('✅ Contest ke registration aur voting posts delete ho gaye. Registration/voting OFF. Ye deleted contest Previous Results mein nahi aayega.',channelAdminKeyboard()); }
+  return ctx.reply('✅ Contest ke registration aur voting posts delete ho gaye. Registration/voting OFF. Ye deleted contest Previous Results mein nahi aayega.',channelAdminKeyboard());
+}
+async function refreshActiveContest(ctx, contestId) {
+  const id=Number(contestId), c=await getContest(id);
+  if (!c || !(await isChannelPaymentAdmin(ctx.from.id,c.channel_id))) {
+    if (ctx.callbackQuery) return ctx.answerCbQuery('Permission nahi hai.',{show_alert:true});
+    return ctx.reply('❌ Permission nahi hai.');
+  }
+  if (!['registration_open','voting_open'].includes(c.status)) {
+    if (ctx.callbackQuery) return ctx.answerCbQuery('Contest active nahi hai.',{show_alert:true});
+    return ctx.reply('ℹ️ Contest active nahi hai.');
+  }
   const posts=await getContestPosts(id);
   const failed=await deleteContestPostsSafely(posts);
-  if(failed.length) return ctx.answerCbQuery(`${failed.length} post delete nahi hua. Bot ko channel mein delete messages permission dein; refresh rok diya gaya hai taaki duplicate posts na banein.`,{show_alert:true});
+  if(failed.length) {
+    const msg=`${failed.length} post delete nahi hua. Bot ko channel mein Delete Messages permission dein; refresh rok diya gaya taaki duplicate posts na banein.`;
+    if (ctx.callbackQuery) return ctx.answerCbQuery(msg,{show_alert:true});
+    return ctx.reply('❌ '+msg);
+  }
   await supabaseTable(`zyntra_contest_posts?contest_id=eq.${id}&is_current=eq.true`,{method:'PATCH',body:{is_current:false,deleted_at:new Date().toISOString()}});
   if(c.registration_open) await renderContestRegistrationPost(c);
   const participants=await supabaseTable(`zyntra_contest_participants?select=*&contest_id=eq.${id}&is_active=eq.true&order=registered_at.asc`);
   for(const p of participants||[]) await sendContestParticipantPost(c,p);
-  await ctx.answerCbQuery('Posts refreshed.');
-  return ctx.reply('✅ Registration aur voting posts fresh publish ho gaye.');
+  if (ctx.callbackQuery) { await ctx.answerCbQuery('Posts refreshed.'); return ctx.reply('✅ Registration aur sabhi participant voting posts fresh publish ho gaye.',channelAdminKeyboard()); }
+  return ctx.reply('✅ Registration aur sabhi participant voting posts fresh publish ho gaye.',channelAdminKeyboard());
+}
+bot.action(/^contest_delete:(\d+)$/, async ctx => deleteActiveContest(ctx, ctx.match[1]));
+bot.action(/^contest_refresh:(\d+)$/, async ctx => refreshActiveContest(ctx, ctx.match[1]));
+bot.action(/^contest_manager:(\d+)$/, async ctx => {
+  const channel = await refreshChannel(Number(ctx.match[1]));
+  if (!channel || !(await isChannelPaymentAdmin(ctx.from.id, channel.id))) return ctx.answerCbQuery('Permission nahi hai.',{show_alert:true});
+  await ctx.answerCbQuery();
+  return showContestManager(ctx, channel);
 });
 bot.action(/^contest_results:(\d+)$/, async ctx => {
   const channelId=Number(ctx.match[1]);
@@ -2149,7 +2179,7 @@ bot.action(/^contest_vote:(\d+):(\d+)$/, async ctx => {
   const contestId=Number(ctx.match[1]), participantId=Number(ctx.match[2]);
   try {
     const c=await getContest(contestId);
-    if(!c || c.status!=='voting_open' || !c.voting_open || new Date(c.end_at).getTime()<=Date.now()) return ctx.answerCbQuery('Voting band hai.',{show_alert:true});
+    if(!c || !c.voting_open || !['registration_open','voting_open'].includes(c.status) || new Date(c.end_at).getTime()<=Date.now()) return ctx.answerCbQuery('Voting band hai.',{show_alert:true});
     const member=await contestMembership(ctx.from.id,c);
     if(!member.ok) return ctx.answerCbQuery('Pehle contest channel join karein. Channel leave karne par vote remove ho jata hai.',{show_alert:true});
     const person=await supabaseTable(`zyntra_contest_participants?select=id&contest_id=eq.${contestId}&id=eq.${participantId}&is_active=eq.true&limit=1`);
@@ -2659,15 +2689,17 @@ bot.on("text", async ctx => {
     }
     if (session.action === 'contest_target') {
       const n=Number(text); if(!Number.isInteger(n)||n<1||n>1000000) return ctx.reply('Valid target number bhejein.');
-      setSession(ctx,{...session,action:'contest_end',target_votes:n}); return ctx.reply('End date/time bhejein. Format: YYYY-MM-DD HH:mm (India time):');
+      setSession(ctx,{...session,action:'contest_end',target_votes:n}); return ctx.reply('End date/time bhejein (India time). Format: YYYY-MM-DD hh:mm AM/PM\nExample: 2026-12-31 08:30 PM');
     }
     if (session.action === 'contest_end') {
-      const m=text.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})$/);
-      if(!m) return ctx.reply('Format sahi nahi hai. Example: 2026-12-31 20:30');
-      const year=Number(m[1]), month=Number(m[2]), day=Number(m[3]), hour=Number(m[4]), minute=Number(m[5]);
-      const calendarCheck=new Date(Date.UTC(year,month-1,day,hour,minute));
-      if(calendarCheck.getUTCFullYear()!==year || calendarCheck.getUTCMonth()!==month-1 || calendarCheck.getUTCDate()!==day || hour>23 || minute>59) return ctx.reply('Valid calendar date/time bhejein.');
-      const end=new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:00+05:30`);
+      const m=text.match(/^(\d{4})-(\d{2})-(\d{2})\s+(0?[1-9]|1[0-2]):([0-5]\d)\s*(AM|PM)$/i);
+      if(!m) return ctx.reply('Format sahi nahi hai. Example: 2026-12-31 08:30 PM');
+      const year=Number(m[1]), month=Number(m[2]), day=Number(m[3]), hour12=Number(m[4]), minute=Number(m[5]);
+      const meridiem=m[6].toUpperCase();
+      const hour24=(hour12 % 12) + (meridiem === 'PM' ? 12 : 0);
+      const calendarCheck=new Date(Date.UTC(year,month-1,day,hour24,minute));
+      if(calendarCheck.getUTCFullYear()!==year || calendarCheck.getUTCMonth()!==month-1 || calendarCheck.getUTCDate()!==day || calendarCheck.getUTCHours()!==hour24 || calendarCheck.getUTCMinutes()!==minute) return ctx.reply('Valid calendar date/time bhejein.');
+      const end=new Date(`${m[1]}-${m[2]}-${m[3]}T${String(hour24).padStart(2,'0')}:${m[5]}:00+05:30`);
       if(!Number.isFinite(end.getTime())||end.getTime()<=Date.now()) return ctx.reply('Future date/time bhejein.');
       setSession(ctx,{...session,action:'contest_contact',end_at:end.toISOString()}); return ctx.reply('Winner prize collect karne ke liye admin ka Telegram username bhejein (example: @admin):');
     }
@@ -2675,7 +2707,7 @@ bot.on("text", async ctx => {
       if(!/^@[A-Za-z0-9_]{5,32}$/.test(text)) return ctx.reply('Valid Telegram username @ ke saath bhejein.');
       const active=await getActiveContest(session.channel.id);
       if(active){sessions.delete(uid);return ctx.reply('Is channel par already active contest hai.');}
-      const rows=await supabaseTable('zyntra_contests',{method:'POST',body:{channel_id:session.channel.id,title:session.title,prize_details:session.prize_details,target_votes:session.target_votes,end_at:session.end_at,prize_contact_username:text,status:'voting_open',registration_open:true,voting_open:true,created_by:uid}});
+      const rows=await supabaseTable('zyntra_contests',{method:'POST',body:{channel_id:session.channel.id,title:session.title,prize_details:session.prize_details,target_votes:session.target_votes,end_at:session.end_at,prize_contact_username:text,status:'registration_open',registration_open:true,voting_open:false,created_by:uid}});
       const contest=rows?.[0]; if(!contest) throw new Error('CONTEST_CREATE_FAILED');
       try { await renderContestRegistrationPost(contest); } catch(e) { await supabaseTable(`zyntra_contests?id=eq.${contest.id}`,{method:'PATCH',body:{status:'cancelled',registration_open:false,voting_open:false}}); throw e; }
       sessions.delete(uid); return ctx.reply(`✅ Contest post publish ho gaya.\\nChannel: ${session.channel.channel_name}\\nTitle: ${contest.title}\\nPaid Add Votes: OFF`,channelAdminKeyboard());
@@ -2691,6 +2723,7 @@ bot.on("text", async ctx => {
       const rows=await supabaseTable('zyntra_contest_participants',{method:'POST',body:{contest_id:contest.id,telegram_id:uid,username:ctx.from.username?`@${ctx.from.username}`:null,participant_name:name,is_active:true}});
       const participant=rows?.[0]; if(!participant) throw new Error('PARTICIPANT_CREATE_FAILED');
       await sendContestParticipantPost(contest,participant);
+      if (!contest.voting_open) await supabaseTable(`zyntra_contests?id=eq.${contest.id}&status=eq.registration_open`,{method:'PATCH',body:{status:'voting_open',voting_open:true}});
       sessions.delete(uid); return ctx.reply('✅ Registration complete! Aapka voting post contest channel par publish ho gaya.');
     }
 
@@ -3165,6 +3198,16 @@ bot.on("text", async ctx => {
         return startAnnouncement(ctx);
       }
       if (key === "Contest Manager" && active?.channel) return showContestManager(ctx, active.channel);
+      if (key === "Delete Post" && active?.channel) {
+        const contest = await getActiveContest(active.channel.id);
+        if (!contest) return ctx.reply("ℹ️ Is channel par koi active contest nahi hai.", channelAdminKeyboard());
+        return ctx.reply(`⚠️ ${contest.title} ke registration aur sabhi voting posts delete karne hain?`, Markup.inlineKeyboard([[Markup.button.callback("Confirm Delete Post", `contest_delete:${contest.id}`)], [Markup.button.callback("Cancel", `contest_manager:${active.channel.id}`)]]));
+      }
+      if (key === "Refresh Post" && active?.channel) {
+        const contest = await getActiveContest(active.channel.id);
+        if (!contest) return ctx.reply("ℹ️ Is channel par koi active contest nahi hai.", channelAdminKeyboard());
+        return refreshActiveContest(ctx, contest.id);
+      }
 
       if (key === "Bot Status") return showOwnerStatus(ctx);
       if (key === "Bot Settings") return showOwnerSettings(ctx);
@@ -3213,6 +3256,16 @@ bot.on("text", async ctx => {
         return startAnnouncement(ctx, active.channel);
       }
       if (key === "Contest Manager") return showContestManager(ctx, active.channel);
+      if (key === "Delete Post") {
+        const contest = await getActiveContest(active.channel.id);
+        if (!contest) return ctx.reply("ℹ️ Is channel par koi active contest nahi hai.", channelAdminKeyboard());
+        return ctx.reply(`⚠️ ${contest.title} ke registration aur sabhi voting posts delete karne hain?`, Markup.inlineKeyboard([[Markup.button.callback("Confirm Delete Post", `contest_delete:${contest.id}`)], [Markup.button.callback("Cancel", `contest_manager:${active.channel.id}`)]]));
+      }
+      if (key === "Refresh Post") {
+        const contest = await getActiveContest(active.channel.id);
+        if (!contest) return ctx.reply("ℹ️ Is channel par koi active contest nahi hai.", channelAdminKeyboard());
+        return refreshActiveContest(ctx, contest.id);
+      }
 
       if (key === "Manage Scanners") {
         setSession(ctx, {
