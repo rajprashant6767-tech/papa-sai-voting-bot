@@ -435,7 +435,6 @@ function channelAdminKeyboard() {
     [b.channel, b.switchChannel],
     [b.users, b.reports],
     [b.contests],
-    ["🗑️ Delete Post", "🔄 Refresh Post"],
     [b.announcement]
   ]).resize();
 }
@@ -1723,6 +1722,28 @@ async function createDepositRequest(ctx, session, photo) {
   return ctx.reply('✅ Screenshot ki image quality, payment type, receiver name, amount, date, time aur UPI reference ID ka automatic text-check pass hua. Request admin ko bhej di gayi hai. Bank/UPI record verify karke sirf admin approve/reject karega; approval ke baad hi amount credit hoga.');
 }
 
+async function showUserProfile(ctx, channel) {
+  const telegramId = String(ctx.from.id);
+  const rows = await supabaseTable(`zyntra_bot_users?select=*&telegram_id=eq.${encodeURIComponent(telegramId)}&limit=1`);
+  const user = rows?.[0] || {};
+  const firstName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ");
+  const displayName = user.display_name || firstName || "Telegram User";
+  const username = user.username || ctx.from.username || null;
+  let balance = null;
+  let transactions = null;
+  if (channel?.id) {
+    const ledger = await supabaseTable(`zyntra_wallet_ledger?select=amount&telegram_id=eq.${encodeURIComponent(telegramId)}&channel_id=eq.${Number(channel.id)}`);
+    balance = (ledger || []).reduce((sum, row) => sum + Number(row.amount || 0), 0);
+    transactions = (ledger || []).length;
+  }
+  const joined = user.created_at ? new Date(user.created_at).toLocaleDateString("en-IN", { timeZone:"Asia/Kolkata" }) : "Not available";
+  const status = user.is_blocked ? "Blocked" : "Active";
+  const walletBlock = channel?.id
+    ? `\n\n💰 <b>WALLET SUMMARY</b>\nAvailable Balance: <b>₹${balance.toFixed(2)}</b>\nTotal Transactions: <b>${transactions}</b>\nChannel: ${contestHtml(channel.channel_name || "Selected channel")}`
+    : "\n\n💰 Wallet summary dekhne ke liye pehle channel select karein.";
+  return ctx.reply(`👤 <b>MY PROFILE</b>\n\n<b>Name:</b> ${contestHtml(displayName)}\n<b>Telegram ID:</b> <code>${telegramId}</code>\n<b>Username:</b> ${username ? `@${contestHtml(username)}` : "Not set"}\n<b>Account Status:</b> ${status}\n<b>Joined Date:</b> ${joined}${walletBlock}`, { parse_mode:"HTML" });
+}
+
 async function showWalletBalance(ctx, channel) {
   if (!channel?.id) return ctx.reply("Pehle channel select karein.");
   const rows = await supabaseTable(`zyntra_wallet_ledger?select=amount&telegram_id=eq.${ctx.from.id}&channel_id=eq.${channel.id}`);
@@ -1955,7 +1976,7 @@ async function sendContestParticipantPost(contest, participant) {
   if (!channel) throw new Error('CONTEST_CHANNEL_NOT_FOUND');
   const counts = await getContestVoteCounts(contest.id);
   const count = counts.get(String(participant.id)) || 0;
-  const text = `🗳️ <b>${contestHtml(participant.participant_name)}</b>\n\n❤️ Votes: <b>${count}</b>\n\nEk user poore contest mein sirf ek vote de sakta hai. Vote karne ke liye contest channel join hona zaroori hai.`;
+  const text = `🗳️ <b>${contestHtml(participant.participant_name)}</b>\n🆔 <b>Telegram ID:</b> <code>${contestHtml(participant.telegram_id)}</code>\n\n❤️ Votes: <b>${count}</b>\n\n👇 Vote karne ke liye button dabayein.`;
   const message = await bot.telegram.sendMessage(channel.channel_id, text, { parse_mode:'HTML', ...await contestVotingMarkup(contest.id, participant.id) });
   await saveContestPost(contest, 'voting', message, participant.id);
   return message;
@@ -1975,11 +1996,11 @@ async function updateContestPostCounts(contestId) {
   const counts = await getContestVoteCounts(contestId);
   const posts = await getContestPosts(contestId);
   for (const post of posts.filter(x => x.post_type === 'voting' && x.participant_id)) {
-    const people = await supabaseTable(`zyntra_contest_participants?select=id,participant_name&contest_id=eq.${Number(contestId)}&id=eq.${Number(post.participant_id)}&limit=1`);
+    const people = await supabaseTable(`zyntra_contest_participants?select=id,participant_name,telegram_id&contest_id=eq.${Number(contestId)}&id=eq.${Number(post.participant_id)}&limit=1`);
     const person = people?.[0];
     if (!person) continue;
     const count = counts.get(String(person.id)) || 0;
-    const body = `🗳️ <b>${contestHtml(person.participant_name)}</b>\n\n❤️ Votes: <b>${count}</b>\n\nEk user poore contest mein sirf ek vote de sakta hai. Vote karne ke liye contest channel join hona zaroori hai.`;
+    const body = `🗳️ <b>${contestHtml(person.participant_name)}</b>\n🆔 <b>Telegram ID:</b> <code>${contestHtml(person.telegram_id)}</code>\n\n❤️ Votes: <b>${count}</b>\n\n👇 Vote karne ke liye button dabayein.`;
     await bot.telegram.editMessageText(post.telegram_chat_id, Number(post.telegram_message_id), undefined, body, { parse_mode:'HTML', ...await contestVotingMarkup(contestId, person.id) }).catch(()=>{});
   }
   const leaderboardPosts=(await getContestPosts(contestId)).filter(p=>p.post_type==='leaderboard');
@@ -2262,6 +2283,8 @@ bot.action(/^contest_vote:(\d+):(\d+)$/, async ctx => {
     if(!member.ok) return ctx.answerCbQuery('Pehle contest channel join karein. Channel leave karne par vote remove ho jata hai.',{show_alert:true});
     const person=await supabaseTable(`zyntra_contest_participants?select=id&contest_id=eq.${contestId}&id=eq.${participantId}&is_active=eq.true&limit=1`);
     if(!person?.length) return ctx.answerCbQuery('Participant available nahi hai.',{show_alert:true});
+    const priorVote=await supabaseTable(`zyntra_contest_votes?select=id&contest_id=eq.${contestId}&voter_telegram_id=eq.${ctx.from.id}&is_active=eq.true&limit=1`);
+    if(priorVote?.length) return ctx.answerCbQuery('⚠️ Aap is contest mein pehle hi vote kar chuke hain. Ek contest mein sirf ek vote allowed hai.',{show_alert:true});
     await supabaseTable('zyntra_contest_votes',{method:'POST',body:{contest_id:contestId,participant_id:participantId,voter_telegram_id:String(ctx.from.id),is_active:true}});
     const counts=await getContestVoteCounts(contestId), total=counts.get(String(participantId))||0;
     await ctx.answerCbQuery('✅ Aapka ek vote record ho gaya.');
@@ -3295,17 +3318,6 @@ bot.on("text", async ctx => {
         return startAnnouncement(ctx);
       }
       if (key === "Contest Manager" && active?.channel) return showContestManager(ctx, active.channel);
-      if (key === "Delete Post" && active?.channel) {
-        const contest = await getActiveContest(active.channel.id);
-        if (!contest) return ctx.reply("ℹ️ Is channel par koi active contest nahi hai.", channelAdminKeyboard());
-        return ctx.reply(`⚠️ ${contest.title} ke registration aur sabhi voting posts delete karne hain?`, Markup.inlineKeyboard([[Markup.button.callback("Confirm Delete Post", `contest_delete:${contest.id}`)], [Markup.button.callback("Cancel", `contest_manager:${active.channel.id}`)]]));
-      }
-      if (key === "Refresh Post" && active?.channel) {
-        const contest = await getActiveContest(active.channel.id);
-        if (!contest) return ctx.reply("ℹ️ Is channel par koi active contest nahi hai.", channelAdminKeyboard());
-        return refreshActiveContest(ctx, contest.id);
-      }
-
       if (key === "Bot Status") return showOwnerStatus(ctx);
       if (key === "Bot Settings") return showOwnerSettings(ctx);
       if (key === "Reports") return showOwnerReports(ctx);
@@ -3353,17 +3365,6 @@ bot.on("text", async ctx => {
         return startAnnouncement(ctx, active.channel);
       }
       if (key === "Contest Manager") return showContestManager(ctx, active.channel);
-      if (key === "Delete Post") {
-        const contest = await getActiveContest(active.channel.id);
-        if (!contest) return ctx.reply("ℹ️ Is channel par koi active contest nahi hai.", channelAdminKeyboard());
-        return ctx.reply(`⚠️ ${contest.title} ke registration aur sabhi voting posts delete karne hain?`, Markup.inlineKeyboard([[Markup.button.callback("Confirm Delete Post", `contest_delete:${contest.id}`)], [Markup.button.callback("Cancel", `contest_manager:${active.channel.id}`)]]));
-      }
-      if (key === "Refresh Post") {
-        const contest = await getActiveContest(active.channel.id);
-        if (!contest) return ctx.reply("ℹ️ Is channel par koi active contest nahi hai.", channelAdminKeyboard());
-        return refreshActiveContest(ctx, contest.id);
-      }
-
       if (key === "Manage Scanners") {
         setSession(ctx, {
           action: "admin_scanner",
@@ -3389,6 +3390,7 @@ bot.on("text", async ctx => {
     if (key === "Add Votes") {
       return ctx.reply("ℹ️ Paid Add Votes disabled hain.");
     }
+    if (key === "My Profile") return showUserProfile(ctx, active?.channel);
 
     if (
       Object.values(BUTTONS.user)
