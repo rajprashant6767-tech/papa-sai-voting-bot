@@ -755,58 +755,65 @@ async function loadOwnerChannels() {
   return data.channels || [];
 }
 
-async function showMainMenu(ctx) {
-  sessions.delete(String(ctx.from.id));
+async function showMainMenu(ctx, forceChannelPick = false) {
+  const uid = String(ctx.from.id);
+  const current = sessions.get(uid);
   await rememberBotUser(ctx).catch(e => console.error("Remember bot user:", e));
 
   try {
-    if (isOwner(ctx)) {
-      const channels = await loadOwnerChannels();
+    // Keep the last selected channel across /start, /menu and bot restarts.
+    // Only the explicit Switch Channel button opens the picker again.
+    if (!forceChannelPick) {
+      let channels = isOwner(ctx) ? await loadOwnerChannels() : await getActiveChannels();
+      let selected = current?.action === "active_channel" && current.channel
+        ? channels.find(c => String(c.id) === String(current.channel.id))
+        : null;
 
-      if (!channels.length) {
-        return ctx.reply(
-          `👑 ${BOT_NAME}\n\nAbhi koi channel nahi hai. Owner Panel se channel add karein.`,
-          ownerKeyboard()
-        );
+      if (!selected) {
+        const remembered = await supabaseTable(
+          `zyntra_user_channels?select=channel_id&telegram_id=eq.${encodeURIComponent(uid)}&order=updated_at.desc&limit=1`
+        ).catch(() => []);
+        const lastId = remembered?.[0]?.channel_id;
+        if (lastId != null) selected = channels.find(c => String(c.id) === String(lastId)) || null;
       }
 
-      setSession(ctx, {
-        action: "owner_channel_pick",
-        channels
-      });
+      if (selected) {
+        let admin = isOwner(ctx);
+        if (!admin) {
+          const adminChannels = await getAdminChannels(ctx.from.id);
+          admin = adminChannels.some(c => String(c.id) === String(selected.id));
+          if (!admin) {
+            const member = await bot.telegram.getChatMember(selected.channel_id, ctx.from.id).catch(() => null);
+            const joined = member && (["creator", "administrator", "member"].includes(member.status) || (member.status === "restricted" && member.is_member));
+            if (!joined) selected = null;
+          }
+        }
+        if (selected) return showChannelDashboard(ctx, selected, admin);
+      }
+    }
 
+    sessions.delete(uid);
+
+    if (isOwner(ctx)) {
+      const channels = await loadOwnerChannels();
+      if (!channels.length) {
+        return ctx.reply(`👑 ${BOT_NAME}\n\nAbhi koi channel nahi hai. Owner Panel se channel add karein.`, ownerKeyboard());
+      }
+      setSession(ctx, { action: "owner_channel_pick", channels });
       return ctx.reply(
         `👑 ${BOT_NAME}\n\nPehle channel select karein jiska dashboard kholna hai:`,
-        Markup.inlineKeyboard(
-          channels.map(c => [
-            Markup.button.callback(
-              `📢 ${c.channel_name}${c.is_active ? "" : " ⏸️ Paused"}`,
-              `select_owner_channel:${c.id}`
-            )
-          ])
-        )
+        Markup.inlineKeyboard(channels.map(c => [Markup.button.callback(`📢 ${c.channel_name}${c.is_active ? "" : " ⏸️ Paused"}`, `select_owner_channel:${c.id}`)]))
       );
     }
 
     const allChannels = await getActiveChannels();
     const joined = await getJoinedChannels(ctx, allChannels);
     const adminChannels = await getAdminChannels(ctx.from.id);
-
-    const adminJoined = joined.filter(c =>
-      adminChannels.some(a => String(a.id) === String(c.id))
-    );
-
-    return showUserChannelPicker(
-      ctx,
-      allChannels,
-      adminJoined.length ? adminJoined : joined
-    );
-
+    const adminJoined = joined.filter(c => adminChannels.some(a => String(a.id) === String(c.id)));
+    return showUserChannelPicker(ctx, allChannels, adminJoined.length ? adminJoined : joined);
   } catch (e) {
     console.error("User start:", e);
-    return ctx.reply(
-      "App channels load nahi ho paaye. Thodi der baad /start karein."
-    );
+    return ctx.reply("App channels load nahi ho paaye. Thodi der baad /start karein.");
   }
 }
 
@@ -1484,247 +1491,110 @@ async function sendDepositInstructions(ctx, channel, amount) {
 }
 
 async function createDepositRequest(ctx, session, photo) {
-  const askAgain = async (reason) => ctx.reply(
-    `${reason}\n\n📸 Sirf abhi ki payment ka original, poora aur clear screenshot dobara bhejein. Purani payment ka screenshot na bhejein.`
-  );
+  const askAgain = reason => ctx.reply(`${reason}\n\n📸 Sirf original, poora aur clear payment screenshot bhejein.`);
   const fileLink = await ctx.telegram.getFileLink(photo.file_id);
   const resp = await fetch(fileLink.href);
-  if (!resp.ok) throw new Error('PHOTO_DOWNLOAD_FAILED');
+  if (!resp.ok) throw new Error("PHOTO_DOWNLOAD_FAILED");
   const buffer = Buffer.from(await resp.arrayBuffer());
-  if (buffer.length > 8 * 1024 * 1024) {
-    return askAgain('❌ Screenshot file bahut badi hai. Full payment screenshot ko normal/compressed image ke roop mein bhejein.');
-  }
-  if (buffer.length < 12 * 1024) {
-    return askAgain('❌ Image bahut chhoti ya incomplete hai. Original full-screen payment screenshot bhejein.');
-  }
+  if (buffer.length > 8 * 1024 * 1024) return askAgain("❌ Image bahut badi hai. Normal/compressed clear screenshot bhejein.");
+  if (buffer.length < 12 * 1024) return askAgain("❌ Image incomplete ya low quality lag rahi hai. Original full screenshot bhejein.");
 
   let ocr;
-  let ocrText = '';
+  let ocrText = "";
+  let imageMeta;
   try {
-    // Payment apps place receipts differently. OCR the complete image and an
-    // enlarged, normalized version instead of assuming a fixed receipt position.
-    const fullOcr = await Tesseract.recognize(buffer, 'eng', {
-      tessedit_pageseg_mode: '11',
-      preserve_interword_spaces: '1'
-    });
-    ocr = fullOcr;
-    const fullText = String(fullOcr.data.text || '');
-    let enhancedText = '';
-    let receiptCropText = '';
-    try {
-      const meta = await sharp(buffer).rotate().metadata();
-      const imageWidth = meta.width || 0;
-      const imageHeight = meta.height || 0;
-      // Try likely receipt panels near the upper/middle area without assuming
-      // every UPI app uses the same exact position or aspect ratio.
-      if (imageWidth >= 350 && imageHeight >= 500) {
-        const cropSpecs = [
-          { left: Math.floor(imageWidth * 0.48), top: Math.floor(imageHeight * 0.12), width: Math.floor(imageWidth * 0.50), height: Math.floor(imageHeight * 0.48) },
-          { left: Math.floor(imageWidth * 0.25), top: Math.floor(imageHeight * 0.08), width: Math.floor(imageWidth * 0.73), height: Math.floor(imageHeight * 0.56) }
-        ];
-        const cropTexts = [];
-        for (const spec of cropSpecs) {
-          const safe = {
-            left: Math.max(0, Math.min(spec.left, imageWidth - 1)),
-            top: Math.max(0, Math.min(spec.top, imageHeight - 1)),
-            width: Math.max(1, Math.min(spec.width, imageWidth - spec.left)),
-            height: Math.max(1, Math.min(spec.height, imageHeight - spec.top))
-          };
-          const crop = await sharp(buffer).rotate().extract(safe)
-            .flatten({ background: '#ffffff' }).grayscale().normalize().sharpen()
-            .resize({ width: Math.min(1800, safe.width * 3) }).png().toBuffer();
-          const cropOcr = await Tesseract.recognize(crop, 'eng', {
-            tessedit_pageseg_mode: '6', preserve_interword_spaces: '1'
-          });
-          cropTexts.push(String(cropOcr.data.text || ''));
-          if (Number(cropOcr.data.confidence || 0) > Number(ocr.data.confidence || 0)) ocr = cropOcr;
-        }
-        receiptCropText = cropTexts.join('\n');
+    imageMeta = await sharp(buffer).rotate().metadata();
+    const full = await Tesseract.recognize(buffer, "eng", { tessedit_pageseg_mode: "11", preserve_interword_spaces: "1" });
+    ocr = full;
+    ocrText = String(full.data.text || "").replace(/\r/g, "\n").replace(/[\t ]+/g, " ").replace(/\n{2,}/g, "\n").trim().slice(0, 18000);
+    // If first pass is weak, try one cleaned/enlarged pass for readability.
+    if (Number(ocr?.data?.confidence || 0) < 35 && imageMeta.width && imageMeta.height) {
+      const enhanced = await sharp(buffer).rotate().flatten({ background: "#fff" }).grayscale().normalize().sharpen()
+        .resize({ width: Math.min(2400, Math.max(1600, imageMeta.width)), withoutEnlargement: false }).png().toBuffer();
+      const second = await Tesseract.recognize(enhanced, "eng", { tessedit_pageseg_mode: "11", preserve_interword_spaces: "1" });
+      if (Number(second.data.confidence || 0) > Number(ocr?.data?.confidence || 0)) {
+        ocr = second;
+        ocrText = String(second.data.text || "").replace(/\r/g, "\n").replace(/[\t ]+/g, " ").replace(/\n{2,}/g, "\n").trim().slice(0, 18000);
       }
-      const maxWidth = 2400;
-      const resizeWidth = Math.min(maxWidth, Math.max(1600, imageWidth || 1600));
-      const enhanced = await sharp(buffer).rotate().flatten({ background: '#ffffff' })
-        .grayscale().normalize().sharpen()
-        .resize({ width: resizeWidth, withoutEnlargement: false }).png().toBuffer();
-      const enhancedOcr = await Tesseract.recognize(enhanced, 'eng', {
-        tessedit_pageseg_mode: '11', preserve_interword_spaces: '1'
-      });
-      enhancedText = String(enhancedOcr.data.text || '');
-      if (Number(enhancedOcr.data.confidence || 0) > Number(ocr.data.confidence || 0)) ocr = enhancedOcr;
-    } catch (enhanceError) {
-      console.warn('Enhanced/receipt OCR skipped:', enhanceError.message);
     }
-    // Receipt-focused OCR comes first so date/time from old transaction history
-    // below the receipt is less likely to be mistaken for the current payment.
-    // Preserve OCR line boundaries: amount parsing must not combine a date's day
-    // number with a nearby misread currency glyph from another line.
-    ocrText = `${receiptCropText}\n${enhancedText}\n${fullText}`
-      .replace(/\r/g, '\n').replace(/[\t ]+/g, ' ')
-      .replace(/\n[ \t]+/g, '\n').replace(/\n{2,}/g, '\n')
-      .trim().slice(0, 18000);
   } catch (e) {
-    console.error('OCR failed:', e.message);
-    return askAgain('❌ Image ka text read nahi ho paaya. Screenshot blur, dark ya cut ho sakta hai. Clear original screenshot bhejein.');
+    console.error("Deposit OCR failed:", e.message);
+    return askAgain("❌ Image read nahi ho paayi. Clear, full payment screenshot bhejein.");
   }
 
-  // OCR can screen the image, but it cannot prove bank settlement. Admin approval
-  // against the bank/UPI record remains mandatory before wallet credit.
   const confidence = Number(ocr?.data?.confidence ?? 0);
-  if (ocrText.length < 18) {
-    return askAgain(`❌ Screenshot ka text read nahi ho paaya (OCR clarity ${Math.round(confidence)}%). Full, bright aur clear payment screenshot bhejein.`);
+  const minDimension = Math.min(Number(imageMeta?.width || 0), Number(imageMeta?.height || 0));
+  if (minDimension < 350 || confidence < 30 || ocrText.length < 12) {
+    return askAgain(`❌ Photo clear/readable nahi hai (OCR clarity ${Math.round(confidence)}%). Original full screenshot bhejein.`);
   }
 
-  const paymentLike = /(upi|paid|payment|transaction|txn|utr|reference|ref\s*no|debit|credited|success(?:ful)?|completed|₹|inr|rs\.?)/i.test(ocrText);
-  if (!paymentLike) {
-    return askAgain('❌ Ye payment screenshot nahi lag raha. Gallery, chat ya kisi doosri cheez ki photo accept nahi hogi. Payment app/bank ka transaction-success screenshot bhejein.');
-  }
-  const successLike = /(payment\s*successful|successfully\s*paid|paid\s*successfully|transaction\s*successful|payment\s*completed|\bsuccess\b|\bpaid\b|debited)/i.test(ocrText);
-  if (!successLike) {
-    return askAgain('❌ Screenshot mein payment successful/paid hone ka clear status nahi mila. Pending/failed payment accept nahi hogi. Payment successful hone ke baad ka screenshot bhejein.');
-  }
+  // Check 1: the image must look like a payment/UPI/bank transaction screen.
+  const paymentLike = /\b(upi|gpay|google\s*pay|phonepe|paytm|bhim|bank|payment|paid|transaction|txn|utr|rrn|reference|ref\s*no|debit|credited|transfer|sent)\b|₹|\binr\b|\brs\.?\s*\d/i.test(ocrText);
+  if (!paymentLike) return askAgain("❌ Ye payment screenshot nahi lag raha. Sirf UPI app ya bank payment/transaction screenshot bhejein; gallery/chat ya kisi aur cheez ki photo nahi.");
 
-  const compactText = ocrText.replace(/[|]/g, 'I');
-  // Common UPI app labels: UPI Ref ID, UPI reference number, UTR, RRN,
-  // transaction ID, bank reference and payment reference.
+  // Check 2: extract a transaction reference/UTR.
+  const compactText = ocrText.replace(/[|]/g, "I");
   const txnPatterns = [
     /(?:upi\s*)?(?:ref(?:erence)?\s*(?:id|no\.?|number)|transaction\s*(?:id|no\.?|number)|txn\s*(?:id|no\.?|number)|utr|rrn|bank\s*ref(?:erence)?|payment\s*ref(?:erence)?)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-]{7,34})/i,
     /(?:upi\s*reference\s*id)[^A-Z0-9]{0,12}([0-9]{8,24})/i
   ];
   let txnMatch = null;
   for (const pattern of txnPatterns) { txnMatch = compactText.match(pattern); if (txnMatch) break; }
-  const txnId = txnMatch ? txnMatch[1].replace(/[^A-Z0-9]/gi, '').toUpperCase() : null;
+  const txnId = txnMatch ? txnMatch[1].replace(/[^A-Z0-9]/gi, "").toUpperCase() : null;
+  if (!txnId) return askAgain("❌ Screenshot mein Transaction ID / UTR / Reference ID clearly nahi mila. Full payment receipt bhejein.");
 
-  // Extract money line-by-line. OCR sometimes mistakes the rupee glyph beside
-  // a date (e.g. 'November 20 at 3:14 PM') and falsely reads the day as ₹20.
-  // Date/time lines are therefore excluded unless they explicitly say Amount/Paid.
-  const amountCandidates = [];
-  const ocrLines = ocrText.split(/\n+/).map(line => line.trim()).filter(Boolean);
-  const currencyRegex = /(?:₹|INR\s*|Rs\.?\s*|[¥￥])\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/gi;
-  const dateWords = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i;
-  const explicitAmountLabel = /\b(amount|total|paid|sent|debited|transferred)\b/i;
-  for (const line of ocrLines) {
-    const looksLikeDateLine = dateWords.test(line) || /\b\d{1,2}[\/.-]\d{1,2}(?:[\/.-]\d{2,4})?\b/.test(line) || /\b\d{1,2}[:.]\d{2}\s*(?:AM|PM)\b/i.test(line);
-    if (looksLikeDateLine && !explicitAmountLabel.test(line)) continue;
-    currencyRegex.lastIndex = 0;
-    let hit;
-    while ((hit = currencyRegex.exec(line)) !== null) amountCandidates.push(hit[1]);
-  }
-  if (!amountCandidates.length) {
-    for (const line of ocrLines) {
-      if (!explicitAmountLabel.test(line)) continue;
-      if (dateWords.test(line) || /\b\d{1,2}[:.]\d{2}\s*(?:AM|PM)\b/i.test(line)) continue;
-      const labelled = line.match(/(?:amount\s*(?:paid|sent|debited)?|paid|sent|debited|total)[^0-9]{0,24}([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/i);
-      if (labelled) amountCandidates.push(labelled[1]);
-    }
-  }
-  const amountSeen = amountCandidates.length ? Number(amountCandidates[0].replace(/,/g, '')) : null;
-
-  // Accept common formats used by UPI apps, including 'November 20 at 3:14 PM',
-  // '20 Nov 2026', '20/11/2026', and ISO dates.
-  const datePatterns = [
-    /\b(\d{1,2}[\/.-]\d{1,2}[\/.-](?:\d{2}|\d{4}))\b/i,
-    /\b(\d{4}[\/.-]\d{1,2}[\/.-]\d{1,2})\b/i,
-    /\b([A-Za-z]{3,9}\s+\d{1,2}(?:,?\s+\d{2,4})?)\b/i,
-    /\b(\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{2,4})?)\b/i
-  ];
-  let dateMatch = null;
-  for (const pattern of datePatterns) { dateMatch = compactText.match(pattern); if (dateMatch) break; }
-  const timeMatch = compactText.match(/\b(\d{1,2}[:.]\d{2}(?::\d{2})?\s*(?:AM|PM)|\d{1,2}[:.]\d{2}(?::\d{2})?)\b/i);
-
-  const expectedName = String(session.expectedAccountName || '').trim();
-  // Some receipt designs render the currency glyph poorly. If OCR finds the
-  // exact requested numeric amount adjacent to the current success heading,
-  // accept it as a candidate for admin review rather than confusing dates/IDs.
-  let verifiedAmountSeen = amountSeen;
-  if (verifiedAmountSeen === null || !Number.isFinite(verifiedAmountSeen)) {
-    const expectedNumeric = Number(session.amount).toFixed(2).replace(/\.00$/, '');
-    const successIndex = compactText.search(/payment\s*successful|transaction\s*successful|successfully\s*paid/i);
-    if (successIndex >= 0) {
-      const successContext = compactText.slice(Math.max(0, successIndex - 45), successIndex + 95);
-      const numericTokens = successContext.match(/\b[0-9]{1,7}(?:\.[0-9]{1,2})?\b/g) || [];
-      if (numericTokens.some(token => Math.abs(Number(token.replace(/,/g, '')) - Number(session.amount)) <= 0.01)) {
-        verifiedAmountSeen = Number(session.amount);
-      }
-    }
-  }
-  const normalizeName = value => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  const normalizedOcr = normalizeName(ocrText);
-  const normalizedExpected = normalizeName(expectedName);
-  const nameMatches = normalizedExpected.length >= 4 && normalizedOcr.includes(normalizedExpected);
-
-  const missing = [];
-  if (!txnId) missing.push('UPI Transaction ID / UTR / Reference ID');
-  if (verifiedAmountSeen === null || !Number.isFinite(verifiedAmountSeen)) missing.push('Amount');
-  if (!dateMatch) missing.push('Date');
-  if (!timeMatch) missing.push('Time');
-  if (!nameMatches) missing.push(`Receiver/Account Name (${expectedName || 'configured name'})`);
-  if (missing.length) {
-    return askAgain(`❌ Screenshot verification mein ye mandatory detail missing ya unreadable hai: ${missing.join(', ')}. In sab details ka same payment screenshot mein clearly visible hona zaroori hai.`);
-  }
-
-  if (Math.abs(verifiedAmountSeen - Number(session.amount)) > 0.01) {
-    return askAgain(`❌ Amount match nahi hua: screenshot mein ₹${verifiedAmountSeen.toFixed(2)} hai, jabki payment request ₹${Number(session.amount).toFixed(2)} ki hai. ₹${Number(session.amount).toFixed(2)} ki successful payment ka screenshot bhejein.`);
-  }
-
-  const dup = await supabaseTable(`zyntra_deposit_requests?select=id,status,amount,ocr_text,created_at&transaction_id=eq.${encodeURIComponent(txnId)}&limit=1`);
+  // Check 3: reject any transaction ID already submitted before, across channels/users.
+  const dup = await supabaseTable(`zyntra_deposit_requests?select=id,status,channel_name,created_at&transaction_id=eq.${encodeURIComponent(txnId)}&limit=1`);
   if (dup.length) {
     const previous = dup[0];
-    const oldOcr = String(previous.ocr_text || '');
-    const oldDate = oldOcr.match(/Detected date:\s*([^\n]+)/i)?.[1]?.trim();
-    const oldTime = oldOcr.match(/Detected time:\s*([^\n]+)/i)?.[1]?.trim();
-    const sameAmount = Number.isFinite(verifiedAmountSeen) && Math.abs(Number(previous.amount) - verifiedAmountSeen) <= 0.01;
-    const sameDateTime = oldDate && oldTime && oldDate === dateMatch[1] && oldTime.toLowerCase() === timeMatch[1].toLowerCase();
-    if (previous.status === 'approved' && sameAmount && sameDateTime) {
-      return askAgain(`❌ Duplicate approved payment: Transaction ID ${txnId} pehle hi approve ho chuki hai (Request #${previous.id}). Is transaction ko dobara credit nahi kiya ja sakta. Nayi payment ka screenshot bhejein.`);
-    }
-    return askAgain(`❌ Duplicate transaction: Transaction ID ${txnId} pehle hi submit ho chuki hai (Request #${previous.id}, status: ${previous.status}). Is screenshot ko dobara submit nahi kiya ja sakta. Nayi payment ka original screenshot bhejein.`);
+    return askAgain(`❌ Duplicate transaction: ye Transaction ID / UTR pehle hi submit ho chuki hai (Request #${previous.id}, status: ${previous.status}). Is transaction ko dobara submit nahi kiya ja sakta.`);
   }
 
   let rows;
   try {
-    rows = await supabaseTable('zyntra_deposit_requests', {
-      method: 'POST',
+    rows = await supabaseTable("zyntra_deposit_requests", {
+      method: "POST",
       body: {
         telegram_id: String(ctx.from.id),
         username: ctx.from.username || null,
-        display_name: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' '),
+        display_name: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" "),
         channel_id: session.channel.id,
         channel_name: session.channel.channel_name,
         amount: session.amount,
         transaction_id: txnId,
-        ocr_text: `${ocrText.slice(0, 3500)}\nDetected date: ${dateMatch[1]}\nDetected time: ${timeMatch[1]}\nDetected receiver name: ${expectedName}\nOCR confidence: ${Math.round(confidence)}`,
+        ocr_text: `${ocrText.slice(0, 3500)}\nOCR confidence: ${Math.round(confidence)}`,
         screenshot_file_id: photo.file_id,
-        status: 'pending'
+        status: "pending"
       }
     });
   } catch (e) {
-    if (String(e.message).includes('409') || String(e.message).includes('23505')) {
-      return askAgain('❌ Duplicate transaction: ye UPI reference ID pehle submit ho chuki hai. Nayi payment ka screenshot bhejein.');
+    if (String(e.message).includes("409") || String(e.message).includes("23505")) {
+      return askAgain("❌ Duplicate transaction: ye UPI reference ID pehle submit ho chuki hai.");
     }
     throw e;
   }
 
   const req = rows[0];
   sessions.delete(String(ctx.from.id));
-  const admins = await supabaseRpc('get_channel_admins_and_scanners', {
+  const admins = await supabaseRpc("get_channel_admins_and_scanners", {
     p_channel_id: session.channel.id,
     p_admin_telegram_id: OWNER_ID
   }).catch(() => null);
   const ids = new Set([OWNER_ID, ...((admins?.admins || []).map(a => String(a.telegram_id)))]);
-  const caption = `💳 NEW DEPOSIT REQUEST #${req.id}\nChannel: ${session.channel.channel_name}\nUser: ${ctx.from.first_name || ''} ${ctx.from.last_name || ''}\nTelegram ID: ${ctx.from.id}\nRequested amount: ₹${Number(session.amount).toFixed(2)}\nOCR amount: ₹${verifiedAmountSeen.toFixed(2)}\nReceiver name: ${expectedName}\nTransaction ID: ${txnId}\nDate: ${dateMatch[1]}\nTime: ${timeMatch[1]}\nOCR clarity: ${Math.round(confidence)}%\n\n⚠️ OCR screening passed; this is NOT proof of bank credit. Verify transaction in bank/UPI statement before approval.`;
+  const caption = `💳 NEW DEPOSIT REQUEST #${req.id}\nChannel: ${session.channel.channel_name}\nUser: ${ctx.from.first_name || ""} ${ctx.from.last_name || ""}\nTelegram ID: ${ctx.from.id}\nRequested amount: ₹${Number(session.amount).toFixed(2)}\nTransaction ID / UTR: ${txnId}\nImage OCR clarity: ${Math.round(confidence)}%\n\n⚠️ OCR sirf screenshot clarity, payment-screen type aur duplicate UTR check karta hai. Ye bank payment confirmation nahi hai. Bank/UPI record verify karke hi approve karein.`;
   for (const id of ids) {
     if (id !== OWNER_ID && !(await isChannelPaymentAdmin(id, session.channel.id))) continue;
     try {
       await bot.telegram.sendPhoto(id, photo.file_id, {
         caption,
         reply_markup: { inline_keyboard: [[
-          { text: '✅ Approve', callback_data: `dep_approve:${req.id}` },
-          { text: '❌ Reject', callback_data: `dep_reject:${req.id}` }
+          { text: "✅ Approve", callback_data: `dep_approve:${req.id}` },
+          { text: "❌ Reject", callback_data: `dep_reject:${req.id}` }
         ]] }
       });
-    } catch (e) { console.error('Notify admin failed', id, e.message); }
+    } catch (e) { console.error("Notify admin failed", id, e.message); }
   }
-  return ctx.reply('✅ Screenshot ki image quality, payment type, receiver name, amount, date, time aur UPI reference ID ka automatic text-check pass hua. Request admin ko bhej di gayi hai. Bank/UPI record verify karke sirf admin approve/reject karega; approval ke baad hi amount credit hoga.');
+  return ctx.reply("✅ Screenshot ke 3 checks pass hue: clear image, payment screenshot, aur unique Transaction ID/UTR. Request admin ko bhej di gayi hai. Bank/UPI record verify karke admin approve/reject karega; approval ke baad hi amount credit hoga.");
 }
 
 async function showUserProfile(ctx, channel) {
@@ -1749,6 +1619,19 @@ async function showUserProfile(ctx, channel) {
   return ctx.reply(`👤 <b>MY PROFILE</b>\n\n<b>Name:</b> ${contestHtml(displayName)}\n<b>Telegram ID:</b> <code>${telegramId}</code>\n<b>Username:</b> ${username ? `@${contestHtml(username)}` : "Not set"}\n<b>Account Status:</b> ${status}\n<b>Joined Date:</b> ${joined}${walletBlock}`, { parse_mode:"HTML" });
 }
 
+async function showPaidVoteParticipants(ctx, channel) {
+  if (!channel?.id) return ctx.reply('Pehle channel select karein.');
+  const contest = await getActiveContest(channel.id);
+  if (!contest || !contest.registration_open || !['registration_open','voting_open'].includes(contest.status) || new Date(contest.end_at).getTime() <= Date.now()) return ctx.reply('🔴 Paid Add Votes OFF hai. Registration OFF hai ya active contest nahi hai.');
+  const rate = Number(contest.paid_vote_rate || 0);
+  if (!(rate > 0)) return ctx.reply('🔴 Paid Add Votes abhi OFF hai. Admin ne ₹1 ka vote rate set nahi kiya hai.');
+  const member = await contestMembership(ctx.from.id, contest);
+  if (!member.ok) return ctx.reply('Paid votes ke liye pehle contest channel join karein.', member.channel ? channelJoinKeyboard([member.channel]) : undefined);
+  const participants = await supabaseTable(`zyntra_contest_participants?select=id,participant_name&contest_id=eq.${Number(contest.id)}&is_active=eq.true&order=registered_at.asc&limit=50`);
+  if (!participants?.length) return ctx.reply('Abhi koi participant registered nahi hai.');
+  const rows = participants.map(p => [Markup.button.callback(`🗳️ ${String(p.participant_name).slice(0,45)}`, `paid_vote_participant:${contest.id}:${p.id}`)]);
+  return ctx.reply(`🗳️ PAID ADD VOTES\n\nContest: ${contest.title}\nRate: ₹1 = ${formatContestVotes(rate)} vote(s)\n\nJis participant ko votes dene hain use select karein:`, Markup.inlineKeyboard(rows));
+}
 async function showWalletBalance(ctx, channel) {
   if (!channel?.id) return ctx.reply("Pehle channel select karein.");
   const rows = await supabaseTable(`zyntra_wallet_ledger?select=amount&telegram_id=eq.${ctx.from.id}&channel_id=eq.${channel.id}`);
@@ -2133,10 +2016,14 @@ async function contestMembership(telegramId, contest) {
     return { ok:false, channel };
   }
 }
+function formatContestVotes(value) {
+  const n = Number(value || 0);
+  return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+}
 async function getContestVoteCounts(contestId) {
-  const votes = await supabaseTable(`zyntra_contest_votes?select=participant_id&contest_id=eq.${Number(contestId)}&is_active=eq.true`);
+  const votes = await supabaseTable(`zyntra_contest_votes?select=participant_id,vote_weight&contest_id=eq.${Number(contestId)}&is_active=eq.true`);
   const counts = new Map();
-  for (const v of votes || []) counts.set(String(v.participant_id), (counts.get(String(v.participant_id)) || 0) + 1);
+  for (const v of votes || []) counts.set(String(v.participant_id), (counts.get(String(v.participant_id)) || 0) + Number(v.vote_weight ?? 1));
   return counts;
 }
 async function contestVotingMarkup(contestId, participantId) {
@@ -2147,7 +2034,7 @@ async function sendContestParticipantPost(contest, participant) {
   if (!channel) throw new Error('CONTEST_CHANNEL_NOT_FOUND');
   const counts = await getContestVoteCounts(contest.id);
   const count = counts.get(String(participant.id)) || 0;
-  const text = `🗳️ <b>${contestHtml(participant.participant_name)}</b>\n🆔 <b>Telegram ID:</b> <code>${contestHtml(participant.telegram_id)}</code>\n\n❤️ Votes: <b>${count}</b>\n\n👇 Vote karne ke liye button dabayein.`;
+  const text = `🗳️ <b>${contestHtml(participant.participant_name)}</b>\n🆔 <b>Telegram ID:</b> <code>${contestHtml(participant.telegram_id)}</code>\n\n❤️ Votes: <b>${formatContestVotes(count)}</b>\n\n👇 Vote karne ke liye button dabayein.`;
   const message = await bot.telegram.sendMessage(channel.channel_id, text, { parse_mode:'HTML', ...await contestVotingMarkup(contest.id, participant.id) });
   await saveContestPost(contest, 'voting', message, participant.id);
   return message;
@@ -2171,7 +2058,7 @@ async function updateContestPostCounts(contestId) {
     const person = people?.[0];
     if (!person) continue;
     const count = counts.get(String(person.id)) || 0;
-    const body = `🗳️ <b>${contestHtml(person.participant_name)}</b>\n🆔 <b>Telegram ID:</b> <code>${contestHtml(person.telegram_id)}</code>\n\n❤️ Votes: <b>${count}</b>\n\n👇 Vote karne ke liye button dabayein.`;
+    const body = `🗳️ <b>${contestHtml(person.participant_name)}</b>\n🆔 <b>Telegram ID:</b> <code>${contestHtml(person.telegram_id)}</code>\n\n❤️ Votes: <b>${formatContestVotes(count)}</b>\n\n👇 Vote karne ke liye button dabayein.`;
     await bot.telegram.editMessageText(post.telegram_chat_id, Number(post.telegram_message_id), undefined, body, { parse_mode:'HTML', ...await contestVotingMarkup(contestId, person.id) }).catch(()=>{});
   }
   const leaderboardPosts=(await getContestPosts(contestId)).filter(p=>p.post_type==='leaderboard');
@@ -2195,8 +2082,8 @@ async function buildContestLeaderboard(contest) {
   const ranking = (participants || []).map(p => ({...p, votes:counts.get(String(p.id)) || 0}))
     .sort((a,b) => b.votes-a.votes || String(a.participant_name).localeCompare(String(b.participant_name)));
   const totalVotes = ranking.reduce((n,p) => n+p.votes, 0);
-  const lines = ranking.length ? ranking.map((p,i) => `${i+1}. ${contestHtml(p.participant_name)} — <b>${p.votes}</b> vote(s)`) : ['Abhi koi participant registered nahi hai.'];
-  const header = `📊 <b>${contestHtml(contest.title)}</b>\n🏅 <b>LIVE VOTER TABLE</b>\n👥 Participants: ${ranking.length} · 🗳️ Total votes: ${totalVotes}\n\n`;
+  const lines = ranking.length ? ranking.map((p,i) => `${i+1}. ${contestHtml(p.participant_name)} — <b>${formatContestVotes(p.votes)}</b> vote(s)`) : ['Abhi koi participant registered nahi hai.'];
+  const header = `📊 <b>${contestHtml(contest.title)}</b>\n🏅 <b>LIVE VOTER TABLE</b>\n👥 Participants: ${ranking.length} · 🗳️ Total votes: ${formatContestVotes(totalVotes)}\n\n`;
   const chunks=[]; let chunk=header;
   for (const line of lines) {
     if ((chunk+'\n'+line).length > 3600) { chunks.push(chunk); chunk=`📊 <b>${contestHtml(contest.title)} — CONTINUED</b>\n\n`; }
@@ -2329,6 +2216,7 @@ async function showContestManager(ctx, channel) {
   const contest = await getActiveContest(channel.id);
   const rows = [];
   if (contest) {
+    rows.push([Markup.button.callback(`💸 Set Paid Vote Rate`, `contest_paid_rate:${contest.id}`)]);
     rows.push([Markup.button.callback('🗑️ Delete Post & Stop Contest', `contest_delete:${contest.id}`)]);
     rows.push([Markup.button.callback('🔄 Refresh Posts', `contest_refresh:${contest.id}`)]);
     rows.push([Markup.button.callback('📊 Contest Report', `contest_report:${contest.id}`)]);
@@ -2337,7 +2225,9 @@ async function showContestManager(ctx, channel) {
     rows.push([Markup.button.callback('➕ Create Contest Post', `contest_create:${channel.id}`)]);
   }
   rows.push([Markup.button.callback('📜 Previous Results (Latest 5)', `contest_results:${channel.id}`)]);
-  return ctx.reply(`🏆 CONTEST MANAGER\n\nChannel: ${channel.channel_name}\n${contest ? `Active contest: ${contest.title}\nStatus: ${contest.status}` : 'No active contest.'}\n\nPaid Add Votes: OFF`, Markup.inlineKeyboard(rows));
+  const paidOn = Boolean(contest && contest.registration_open && Number(contest.paid_vote_rate || 0) > 0);
+  const paidLine = contest ? `Paid Add Votes: ${paidOn ? '🟢 ON' : '🔴 OFF'}\nRate: ₹1 = ${formatContestVotes(contest.paid_vote_rate || 0)} vote(s)` : 'Paid Add Votes: OFF';
+  return ctx.reply(`🏆 CONTEST MANAGER\n\nChannel: ${channel.channel_name}\n${contest ? `Active contest: ${contest.title}\nStatus: ${contest.status}\nRegistration: ${contest.registration_open ? 'ON' : 'OFF'}` : 'No active contest.'}\n\n${paidLine}`, Markup.inlineKeyboard(rows));
 }
 async function startContestWizard(ctx, channel) {
   if (!(await isChannelPaymentAdmin(ctx.from.id, channel.id))) return ctx.answerCbQuery('Permission nahi hai.', { show_alert:true });
@@ -2373,6 +2263,15 @@ bot.action(/^contest_create:(\d+)$/, async ctx => {
   const channel = await refreshChannel(Number(ctx.match[1]));
   if (!channel) return ctx.answerCbQuery('Channel nahi mila.', { show_alert:true });
   return startContestWizard(ctx, channel);
+});
+bot.action(/^contest_paid_rate:(\d+)$/, async ctx => {
+  const contest = await getContest(Number(ctx.match[1]));
+  if (!contest || !(await isChannelPaymentAdmin(ctx.from.id, contest.channel_id))) return ctx.answerCbQuery('Permission nahi hai.', { show_alert:true });
+  if (!contest.registration_open || !['registration_open','voting_open'].includes(contest.status)) return ctx.answerCbQuery('Registration OFF hai. Paid Add Votes bhi OFF rahega.', { show_alert:true });
+  const channel = await refreshChannel(contest.channel_id);
+  setSession(ctx, { action:'contest_paid_rate', channel, admin:true, contest_id:contest.id });
+  await ctx.answerCbQuery();
+  return ctx.reply('💸 Paid Votes rate set karein. ₹1 ke badle kitne votes milenge?\nExamples: 1, 1.5, 2\nOFF karne ke liye 0 bhejein.');
 });
 async function deleteActiveContest(ctx, contestId) {
   const id=Number(contestId), c=await getContest(id);
@@ -2445,6 +2344,24 @@ bot.action(/^contest_report:(\d+)$/, async ctx => {
   await supabaseTable('zyntra_channel_reports',{method:'POST',body:{channel_id:c.channel_id,contest_id:id,report_type:'contest_summary',created_by:String(ctx.from.id),report_data:{title:c.title,status:c.status,participants:participants?.length||0,active_votes:votes?.length||0,posts:posts?.length||0}}});
   await ctx.answerCbQuery(); return ctx.reply(`📈 CHANNEL REPORT\n\nContest: ${c.title}\nStatus: ${c.status}\nParticipants: ${participants?.length||0}\nActive votes: ${votes?.length||0}\nCurrent posts: ${posts?.length||0}\nPaid Add Votes: OFF`);
 });
+bot.action(/^paid_vote_participant:(\d+):(\d+)$/, async ctx => {
+  try {
+    const contestId=Number(ctx.match[1]), participantId=Number(ctx.match[2]);
+    const contest=await getContest(contestId);
+    if(!contest || !contest.registration_open || !['registration_open','voting_open'].includes(contest.status) || new Date(contest.end_at).getTime()<=Date.now() || !(Number(contest.paid_vote_rate)>0)) return ctx.answerCbQuery('Paid Add Votes OFF hai.',{show_alert:true});
+    const member=await contestMembership(ctx.from.id,contest);
+    if(!member.ok) return ctx.answerCbQuery('Pehle contest channel join karein.',{show_alert:true});
+    const person=await supabaseTable(`zyntra_contest_participants?select=id,participant_name&contest_id=eq.${contestId}&id=eq.${participantId}&is_active=eq.true&limit=1`);
+    if(!person?.length) return ctx.answerCbQuery('Participant available nahi hai.',{show_alert:true});
+    const channel=await refreshChannel(contest.channel_id);
+    const ledger=await supabaseTable(`zyntra_wallet_ledger?select=amount&telegram_id=eq.${ctx.from.id}&channel_id=eq.${contest.channel_id}`);
+    const balance=(ledger||[]).reduce((sum,row)=>sum+Number(row.amount||0),0);
+    setSession(ctx,{action:'paid_vote_amount',contest_id:contestId,participant_id:participantId,channel,admin:false});
+    await ctx.answerCbQuery();
+    return ctx.reply(`Selected: ${person[0].participant_name}\nRate: ₹1 = ${formatContestVotes(contest.paid_vote_rate)} vote(s)\nWallet: ₹${balance.toFixed(2)}\n\nKitna amount use karna hai? Amount ₹ mein bhejein (maximum ₹${balance.toFixed(2)}):`);
+  } catch(e) { console.error('Paid vote participant:',e?.message||e); return ctx.answerCbQuery('Request process nahi ho saki.',{show_alert:true}); }
+});
+
 bot.action(/^contest_vote:(\d+):(\d+)$/, async ctx => {
   const contestId=Number(ctx.match[1]), participantId=Number(ctx.match[2]);
   try {
@@ -2454,7 +2371,7 @@ bot.action(/^contest_vote:(\d+):(\d+)$/, async ctx => {
     if(!member.ok) return ctx.answerCbQuery('Pehle contest channel join karein. Channel leave karne par vote remove ho jata hai.',{show_alert:true});
     const person=await supabaseTable(`zyntra_contest_participants?select=id&contest_id=eq.${contestId}&id=eq.${participantId}&is_active=eq.true&limit=1`);
     if(!person?.length) return ctx.answerCbQuery('Participant available nahi hai.',{show_alert:true});
-    const priorVote=await supabaseTable(`zyntra_contest_votes?select=id&contest_id=eq.${contestId}&voter_telegram_id=eq.${ctx.from.id}&is_active=eq.true&limit=1`);
+    const priorVote=await supabaseTable(`zyntra_contest_votes?select=id&contest_id=eq.${contestId}&voter_telegram_id=eq.${ctx.from.id}&vote_type=eq.free&is_active=eq.true&limit=1`);
     if(priorVote?.length) return ctx.answerCbQuery('⚠️ Aap is contest mein pehle hi vote kar chuke hain. Ek contest mein sirf ek vote allowed hai.',{show_alert:true});
     await supabaseTable('zyntra_contest_votes',{method:'POST',body:{contest_id:contestId,participant_id:participantId,voter_telegram_id:String(ctx.from.id),is_active:true}});
     const counts=await getContestVoteCounts(contestId), total=counts.get(String(participantId))||0;
@@ -2468,7 +2385,7 @@ bot.action(/^contest_vote:(\d+):(\d+)$/, async ctx => {
     if(String(e?.message||'').includes('DATABASE_ERROR')) {
       // Only report a duplicate if a row for this voter actually exists.
       try {
-        const existing = await supabaseTable(`zyntra_contest_votes?select=id,is_active&contest_id=eq.${contestId}&voter_telegram_id=eq.${ctx.from.id}&limit=1`);
+        const existing = await supabaseTable(`zyntra_contest_votes?select=id,is_active&contest_id=eq.${contestId}&voter_telegram_id=eq.${ctx.from.id}&vote_type=eq.free&limit=1`);
         if (existing?.length) return ctx.answerCbQuery('Aap is contest mein apna ek vote pehle hi de chuke hain. Ek contest mein ek hi vote allowed hai.',{show_alert:true});
       } catch (_) {}
     }
@@ -2914,8 +2831,12 @@ bot.on('photo', async ctx => {
     return ctx.reply('Account holder ka exact name bhejein:');
   }
   if(s.action==='deposit_screenshot') {
-    try { return await createDepositRequest(ctx,s,ctx.message.photo[ctx.message.photo.length-1]); }
-    catch(e){console.error('Deposit screenshot:',e);return ctx.reply('❌ Screenshot process nahi ho saka. Dobara clear image bhejein.');}
+    let waiting;
+    try {
+      waiting = await ctx.reply('⏳ Payment screenshot verify ho raha hai...');
+      return await createDepositRequest(ctx,s,ctx.message.photo[ctx.message.photo.length-1]);
+    } catch(e){console.error('Deposit screenshot:',e);return ctx.reply('❌ Screenshot process nahi ho saka. Dobara clear image bhejein.');}
+    finally { if(waiting?.message_id) await ctx.telegram.deleteMessage(ctx.chat.id,waiting.message_id).catch(()=>{}); }
   }
 });
 
@@ -2943,10 +2864,11 @@ bot.on("text", async ctx => {
     const userDepositSession = ["deposit_amount", "deposit_screenshot"].includes(session.action);
     const userPromoSession = session.action === "promo_redeem_code";
     const userContestSession = session.action === 'contest_register_name';
+    const userPaidVoteSession = session.action === 'paid_vote_amount';
     const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason"].includes(session.action) &&
       await isChannelPaymentAdmin(uid, session.request?.channel_id).catch(() => false);
 
-    if (!isOwner(ctx) && !adminSession && !userDepositSession && !userPromoSession && !userContestSession && !authorizedDepositReview &&
+    if (!isOwner(ctx) && !adminSession && !userDepositSession && !userPromoSession && !userContestSession && !userPaidVoteSession && !authorizedDepositReview &&
       session.action !== "active_channel" && session.action !== "user_channel_pick" && session.action !== "announcement_comment") {
       sessions.delete(uid);
       return ctx.reply("❌ Is action ki permission nahi hai. Menu se option dobara select karein.");
@@ -3003,6 +2925,39 @@ bot.on("text", async ctx => {
       await supabaseTable(`zyntra_channel_promos?id=eq.${session.promoId}&channel_id=eq.${Number(session.channel.id)}&status=eq.active`,{method:"PATCH",body:{reward_amount:session.newReward,max_redemptions:n,updated_at:new Date().toISOString()}});
       setSession(ctx,{action:"active_channel",channel:session.channel,admin:true});
       return ctx.reply("✅ Promo update ho gaya.",promoManagerKeyboard());
+    }
+
+    if (session.action === 'contest_paid_rate') {
+      const rate=Number(text);
+      if(!Number.isFinite(rate)||rate<0||rate>1000||Math.round(rate*100)!==rate*100) return ctx.reply('0 se 1000 tak valid rate bhejein. Maximum 2 decimal places. Example: 1.5');
+      const contest=await getContest(session.contest_id);
+      if(!contest || !contest.registration_open || !['registration_open','voting_open'].includes(contest.status)) { sessions.delete(uid); return ctx.reply('Registration OFF ho chuki hai. Paid Add Votes OFF hai.'); }
+      await supabaseTable(`zyntra_contests?id=eq.${Number(contest.id)}&channel_id=eq.${Number(session.channel.id)}`,{method:'PATCH',body:{paid_vote_rate:rate}});
+      sessions.set(uid,{action:'active_channel',channel:session.channel,admin:true});
+      return ctx.reply(`✅ Paid Vote Rate save ho gaya.\n₹1 = ${formatContestVotes(rate)} vote(s)\nPaid Add Votes: ${rate>0?'🟢 ON':'🔴 OFF'}`,channelAdminKeyboard());
+    }
+    if (session.action === 'paid_vote_amount') {
+      const amount=Number(text);
+      if(!Number.isFinite(amount)||amount<=0||amount>100000||Math.round(amount*100)!==amount*100) return ctx.reply('❌ ₹0.01 se ₹100000 tak valid amount bhejein (maximum 2 decimal places).');
+      const contest=await getContest(session.contest_id);
+      if(!contest || !contest.registration_open || !['registration_open','voting_open'].includes(contest.status) || new Date(contest.end_at).getTime()<=Date.now() || !(Number(contest.paid_vote_rate)>0)) { sessions.delete(uid); return ctx.reply('🔴 Registration OFF hai. Paid Add Votes band ho gaye.'); }
+      const member=await contestMembership(uid,contest);
+      if(!member.ok) { sessions.delete(uid); return ctx.reply('Pehle contest channel join karein.'); }
+      const result=await supabaseRpc('zyntra_purchase_contest_votes',{p_contest_id:Number(contest.id),p_participant_id:Number(session.participant_id),p_telegram_id:uid,p_amount:amount});
+      if(!result?.ok) {
+        const messages={INSUFFICIENT_BALANCE:'❌ Wallet balance kam hai.',REGISTRATION_CLOSED:'🔴 Registration OFF hai. Paid Add Votes band hain.',PARTICIPANT_NOT_FOUND:'❌ Participant available nahi hai.',PAID_VOTES_OFF:'🔴 Admin ne Paid Add Votes OFF kiya hai.'};
+        if(result?.code==='INSUFFICIENT_BALANCE') { sessions.delete(uid); return ctx.reply(messages[result.code]||'❌ Wallet balance kam hai.'); }
+        if(result?.code==='REGISTRATION_CLOSED'||result?.code==='PARTICIPANT_NOT_FOUND'||result?.code==='PAID_VOTES_OFF') { sessions.delete(uid); return ctx.reply(messages[result.code]); }
+        return ctx.reply('❌ Paid votes add nahi ho paaye. Dobara try karein.');
+      }
+      sessions.delete(uid);
+      await updateContestPostCounts(contest.id);
+      const total=Number(result.participant_votes||0);
+      if(total>=Number(contest.target_votes)) {
+        const people=await supabaseTable(`zyntra_contest_participants?select=*&id=eq.${Number(session.participant_id)}&contest_id=eq.${Number(contest.id)}&limit=1`);
+        if(people?.[0]) await publishContestWinner(contest,people[0],total);
+      }
+      return ctx.reply(`✅ Paid votes add ho gaye!\nParticipant: ${result.participant_name || 'Selected participant'}\nAmount deducted: ₹${amount.toFixed(2)}\nVotes added: ${formatContestVotes(result.votes_added)}\nNew wallet balance: ₹${Number(result.balance).toFixed(2)}`);
     }
 
     if (session.action === 'contest_title') {
@@ -3484,7 +3439,7 @@ bot.on("text", async ctx => {
       }
 
       if (key === "Switch Channel") {
-        return showMainMenu(ctx);
+        return showMainMenu(ctx, true);
       }
 
       if (key === "Add Channel") {
@@ -3572,7 +3527,7 @@ bot.on("text", async ctx => {
 
   } else {
     if (key === "Switch Channel") {
-      return showMainMenu(ctx);
+      return showMainMenu(ctx, true);
     }
 
     if (active?.admin) {
@@ -3622,7 +3577,7 @@ bot.on("text", async ctx => {
     }
 
     if (key === "Add Votes") {
-      return ctx.reply("ℹ️ Paid Add Votes disabled hain.");
+      return showPaidVoteParticipants(ctx, active?.channel);
     }
     if (key === "My Profile") return showUserProfile(ctx, active?.channel);
 
