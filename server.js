@@ -1775,17 +1775,37 @@ function promoManagerKeyboard() {
   ]);
 }
 function parseIndiaPromoDateTime(value) {
-  const m=String(value||"").trim().match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})$/);
+  const m=String(value||"").trim().match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
   if(!m) return null;
-  const [,ys,mos,ds,hs,mins]=m, year=+ys, month=+mos, day=+ds, hour=+hs, minute=+mins;
-  if(hour>23||minute>59) return null;
+  const [,ys,mos,ds,hs,mins,ampmRaw]=m;
+  const year=+ys, month=+mos, day=+ds, rawHour=+hs, minute=+mins;
+  if(minute>59) return null;
+  let hour=rawHour;
+  if(ampmRaw){
+    if(rawHour<1||rawHour>12) return null;
+    const ampm=ampmRaw.toUpperCase();
+    hour=(rawHour%12)+(ampm==="PM"?12:0);
+  } else if(rawHour>23) return null;
   const check=new Date(Date.UTC(year,month-1,day,hour,minute));
   if(check.getUTCFullYear()!==year||check.getUTCMonth()!==month-1||check.getUTCDate()!==day) return null;
-  const d=new Date(`${ys}-${mos}-${ds}T${String(hour).padStart(2,"0")}:${mins}:00+05:30`);
+  const d=new Date(`${ys}-${mos}-${ds}T${String(hour).padStart(2,"0")}:${String(minute).padStart(2,"0")}:00+05:30`);
   return Number.isFinite(d.getTime())?d.toISOString():null;
 }
+function parsePromoDurationMs(value) {
+  const input=String(value||"").trim().toLowerCase();
+  const h=input.match(/(\d+)\s*(?:h|hr|hrs|hour|hours)\b/);
+  const m=input.match(/(\d+)\s*(?:m|min|mins|minute|minutes)\b/);
+  if(!h&&!m) return null;
+  const hours=h?Number(h[1]):0, minutes=m?Number(m[1]):0;
+  if(!Number.isSafeInteger(hours)||!Number.isSafeInteger(minutes)||(h&&minutes>59)) return null;
+  const total=(hours*60+minutes)*60*1000;
+  return total>0&&total<=365*24*60*60*1000?total:null;
+}
 async function ensurePromoAdmin(ctx,channel) {
-  if(!channel?.id||isOwner(ctx)) return false;
+  // Owner can manage promos for every selected/connected channel.
+  // Regular channel admins remain restricted to their assigned channel.
+  if(!channel?.id) return false;
+  if(isOwner(ctx)) return true;
   return isChannelPaymentAdmin(ctx.from.id,channel.id).catch(()=>false);
 }
 async function showPromoManager(ctx,channel) {
@@ -1803,7 +1823,8 @@ async function showChannelPromos(ctx,channel) {
       Markup.button.callback(`✏️ Edit ${p.promo_code}`,`promo_edit:${p.id}`),
       Markup.button.callback(`⏹️ Stop ${p.promo_code}`,`promo_disable:${p.id}`)
     ]);
-    return `${i+1}. <b>${p.promo_code}</b>\nReward: ₹${Number(p.reward_amount).toFixed(2)}\nUsed: ${Number(p.redeemed_count)}/${Number(p.max_redemptions)}\nSchedule: ${p.starts_at?formatDate(p.starts_at):"Immediately"} — ${p.ends_at?formatDate(p.ends_at):"No expiry"}`;
+    const schedule=p.starts_at?`${formatDate(p.starts_at)} — ${p.ends_at?formatDate(p.ends_at):"No expiry"}`:(p.ends_at?`Timer ends: ${formatDate(p.ends_at)}`:"No expiry");
+    return `${i+1}. <b>${p.promo_code}</b>\nReward: ₹${Number(p.reward_amount).toFixed(2)}\nUsed: ${Number(p.redeemed_count)}/${Number(p.max_redemptions)}\n${schedule}`;
   }).join("\n\n");
   buttons.push([Markup.button.callback("↩️ Promo Manager","promo_back")]);
   await ctx.answerCbQuery();
@@ -1900,13 +1921,16 @@ bot.action("promo_back",async ctx=>{
   setSession(ctx,{action:"active_channel",channel:s.channel,admin:true});
   return ctx.reply(`🛡️ ADMIN PANEL\n\nChannel: ${s.channel.channel_name}`,channelAdminKeyboard());
 });
-bot.action(/^promo_mode:(normal|scheduled)$/,async ctx=>{
+bot.action(/^promo_mode:(timer|scheduled)$/,async ctx=>{
   const s=getSession(ctx);
   if(!s||s.action!=="promo_mode"||!(await ensurePromoAdmin(ctx,s.channel))) return ctx.answerCbQuery("Permission/session error.",{show_alert:true});
   await ctx.answerCbQuery();
-  if(ctx.match[1]==="normal") return createChannelPromo(ctx,{...s,startsAt:null,endsAt:null});
+  if(ctx.match[1]==="timer"){
+    setSession(ctx,{...s,action:"promo_duration"});
+    return ctx.reply("⏳ Promo kitni der tak active rahega? Hours aur minutes bhejein.\nExamples: 2 hours 30 minutes / 2h 30m / 45 minutes\nMaximum: 365 days");
+  }
   setSession(ctx,{...s,action:"promo_start"});
-  return ctx.reply("📅 Promo start date/time bhejein (India time). Format: YYYY-MM-DD HH:mm\nExample: 2026-12-20 18:30");
+  return ctx.reply("📅 Promo start date/time bhejein (India time). Format: YYYY-MM-DD HH:mm ya YYYY-MM-DD hh:mm AM/PM\nExample: 2026-12-20 18:30");
 });
 bot.action(/^promo_disable:(\d+)$/,async ctx=>{
   const s=getSession(ctx),id=Number(ctx.match[1]);
@@ -2939,19 +2963,26 @@ bot.on("text", async ctx => {
       if(!Number.isInteger(n)||n<1||n>100000) return ctx.reply("❌ 1 se 100000 tak valid maximum users bhejein.");
       setSession(ctx,{...session,action:"promo_mode",maxRedemptions:n});
       return ctx.reply("Promo type select karein:",Markup.inlineKeyboard([
-        [Markup.button.callback("♾️ Normal — No expiry","promo_mode:normal")],
+        [Markup.button.callback("⏳ Timer Promo — Duration set karein","promo_mode:timer")],
         [Markup.button.callback("📅 Scheduled — Start & End","promo_mode:scheduled")]
       ]));
     }
+    if(session.action==="promo_duration"){
+      const durationMs=parsePromoDurationMs(text);
+      if(!durationMs) return ctx.reply("❌ Valid duration bhejein, jaise 2h 30m ya 45 minutes. Minutes 0–59 hone chahiye.");
+      const startsAt=new Date().toISOString();
+      const endsAt=new Date(Date.now()+durationMs).toISOString();
+      return createChannelPromo(ctx,{...session,startsAt:null,endsAt,timerDurationMs:durationMs});
+    }
     if(session.action==="promo_start"){
       const start=parseIndiaPromoDateTime(text);
-      if(!start||new Date(start).getTime()<=Date.now()) return ctx.reply("❌ Future date/time bhejein. Format: YYYY-MM-DD HH:mm");
+      if(!start||new Date(start).getTime()<=Date.now()) return ctx.reply("❌ Future date/time bhejein. Format: YYYY-MM-DD HH:mm ya YYYY-MM-DD hh:mm AM/PM. India time (IST).");
       setSession(ctx,{...session,action:"promo_end",startsAt:start});
-      return ctx.reply("📅 Promo end date/time bhejein (India time). Start ke baad ka time hona chahiye. Format: YYYY-MM-DD HH:mm");
+      return ctx.reply("📅 Promo end date/time bhejein (India time). Start ke baad ka time hona chahiye. Format: YYYY-MM-DD HH:mm ya YYYY-MM-DD hh:mm AM/PM");
     }
     if(session.action==="promo_end"){
       const end=parseIndiaPromoDateTime(text);
-      if(!end||new Date(end).getTime()<=new Date(session.startsAt).getTime()) return ctx.reply("❌ End date/time start se baad ka hona chahiye. Format: YYYY-MM-DD HH:mm");
+      if(!end||new Date(end).getTime()<=new Date(session.startsAt).getTime()) return ctx.reply("❌ End date/time start se baad ka hona chahiye. Format: YYYY-MM-DD HH:mm ya YYYY-MM-DD hh:mm AM/PM");
       return createChannelPromo(ctx,{...session,endsAt:end});
     }
     if(session.action==="promo_redeem_code"){
@@ -3424,7 +3455,6 @@ bot.on("text", async ctx => {
   }
   if (key === "Promo Manager") {
     if (!active?.channel) return ctx.reply("Pehle channel select karein.");
-    if (isOwner(ctx)) return ctx.reply("❌ Promo Manager sirf assigned channel admins ke liye hai.");
     return showPromoManager(ctx,active.channel);
   }
 
