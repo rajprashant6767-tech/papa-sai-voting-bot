@@ -363,7 +363,8 @@ const BUTTONS = {
     profile: "👤 My Profile",
     addDeposit: "💳 Add Deposit",
     walletHistory: "📜 Wallet History",
-    switchChannel: "🔄 Switch Channel"
+    switchChannel: "🔄 Switch Channel",
+    redeemPromo: "🎟️ Redeem Promo"
   },
 
   admin: {
@@ -374,7 +375,8 @@ const BUTTONS = {
     reports: "📈 Channel Reports",
     announcement: "📣 Announcement",
     scanners: "🔍 Manage Scanners",
-    contests: "🏆 Contest Manager"
+    contests: "🏆 Contest Manager",
+    promos: "🎁 Promo Manager"
   }
 };
 
@@ -424,6 +426,7 @@ function userKeyboard() {
     [b.register, b.addVotes],
     [b.balance, b.profile],
     [b.addDeposit, b.walletHistory],
+    [b.redeemPromo],
     [b.switchChannel]
   ]).resize();
 }
@@ -435,6 +438,7 @@ function channelAdminKeyboard() {
     [b.channel, b.switchChannel],
     [b.users, b.reports],
     [b.contests],
+    [b.promos],
     [b.announcement]
   ]).resize();
 }
@@ -446,6 +450,7 @@ function channelUserDashboardKeyboard(isAdminUser = false, isOwnerUser = false) 
     [b.register, b.addVotes],
     [b.balance, b.profile],
     [b.addDeposit, b.walletHistory],
+    [b.redeemPromo],
     [b.switchChannel]
   ];
 
@@ -1757,6 +1762,105 @@ async function showWalletHistory(ctx, channel) {
   const body = rows.map((r,i)=>`${i+1}. ${r.entry_type} ${Number(r.amount)>=0?'+':''}₹${Number(r.amount).toFixed(2)}\n${r.note||''}\n${new Date(r.created_at).toLocaleString('en-IN')}`).join('\n\n');
   return ctx.reply(`📜 WALLET HISTORY\n\n${body}`);
 }
+
+/* ---------------- CHANNEL PROMO REWARDS ----------------
+   INR rewards are credited directly to the selected channel wallet ledger.
+   This feature does not include betting, wagering, or cash-out.
+*/
+function promoManagerKeyboard() {
+  return Markup.inlineKeyboard([
+    [Markup.button.callback("➕ Create Promo", "promo_create")],
+    [Markup.button.callback("📋 Active Promos", "promo_list")],
+    [Markup.button.callback("↩️ Back to Admin Panel", "promo_back")]
+  ]);
+}
+function parseIndiaPromoDateTime(value) {
+  const m=String(value||"").trim().match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})$/);
+  if(!m) return null;
+  const [,ys,mos,ds,hs,mins]=m, year=+ys, month=+mos, day=+ds, hour=+hs, minute=+mins;
+  if(hour>23||minute>59) return null;
+  const check=new Date(Date.UTC(year,month-1,day,hour,minute));
+  if(check.getUTCFullYear()!==year||check.getUTCMonth()!==month-1||check.getUTCDate()!==day) return null;
+  const d=new Date(`${ys}-${mos}-${ds}T${String(hour).padStart(2,"0")}:${mins}:00+05:30`);
+  return Number.isFinite(d.getTime())?d.toISOString():null;
+}
+async function ensurePromoAdmin(ctx,channel) {
+  if(!channel?.id||isOwner(ctx)) return false;
+  return isChannelPaymentAdmin(ctx.from.id,channel.id).catch(()=>false);
+}
+async function showPromoManager(ctx,channel) {
+  if(!(await ensurePromoAdmin(ctx,channel))) return ctx.reply("❌ Sirf selected channel ka assigned admin Promo Manager use kar sakta hai.");
+  setSession(ctx,{action:"active_channel",channel,admin:true});
+  return ctx.reply(`🎁 PROMO MANAGER\n\nChannel: ${channel.channel_name}\n\nHar successful redemption par ₹ reward isi channel ke user wallet mein credit hoga.`,promoManagerKeyboard());
+}
+async function showChannelPromos(ctx,channel) {
+  if(!(await ensurePromoAdmin(ctx,channel))) return ctx.answerCbQuery("Permission nahi hai.",{show_alert:true});
+  const rows=await supabaseTable(`zyntra_channel_promos?select=id,promo_code,reward_amount,max_redemptions,redeemed_count,status,starts_at,ends_at&channel_id=eq.${Number(channel.id)}&status=eq.active&order=created_at.desc&limit=25`);
+  if(!rows?.length) { await ctx.answerCbQuery(); return ctx.reply("📋 Is channel par koi active promo nahi hai.",promoManagerKeyboard()); }
+  const buttons=[];
+  const body=rows.map((p,i)=>{
+    buttons.push([
+      Markup.button.callback(`✏️ Edit ${p.promo_code}`,`promo_edit:${p.id}`),
+      Markup.button.callback(`⏹️ Stop ${p.promo_code}`,`promo_disable:${p.id}`)
+    ]);
+    return `${i+1}. <b>${p.promo_code}</b>\nReward: ₹${Number(p.reward_amount).toFixed(2)}\nUsed: ${Number(p.redeemed_count)}/${Number(p.max_redemptions)}\nSchedule: ${p.starts_at?formatDate(p.starts_at):"Immediately"} — ${p.ends_at?formatDate(p.ends_at):"No expiry"}`;
+  }).join("\n\n");
+  buttons.push([Markup.button.callback("↩️ Promo Manager","promo_back")]);
+  await ctx.answerCbQuery();
+  return ctx.reply(`📋 <b>ACTIVE PROMOS</b>\nChannel: ${contestHtml(channel.channel_name)}\n\n${body}`,{parse_mode:"HTML",...Markup.inlineKeyboard(buttons)});
+}
+async function createChannelPromo(ctx,session) {
+  const promoCode="ZYL"+crypto.randomBytes(4).toString("hex").toUpperCase();
+  const rows=await supabaseTable("zyntra_channel_promos",{method:"POST",body:[{
+    channel_id:Number(session.channel.id),promo_code:promoCode,
+    reward_amount:Number(session.rewardAmount).toFixed(2),
+    max_redemptions:Number(session.maxRedemptions),redeemed_count:0,
+    starts_at:session.startsAt||null,ends_at:session.endsAt||null,
+    status:"active",created_by:String(ctx.from.id)
+  }]});
+  if(!rows?.[0]) throw new Error("PROMO_CREATE_FAILED");
+  setSession(ctx,{action:"active_channel",channel:session.channel,admin:true});
+  return ctx.reply(`✅ PROMO CREATED\n\nCode: <code>${promoCode}</code>\nReward: ₹${Number(session.rewardAmount).toFixed(2)} per user\nMaximum users: ${Number(session.maxRedemptions)}\nStart: ${session.startsAt?formatDate(session.startsAt):"Immediately"}\nEnd: ${session.endsAt?formatDate(session.endsAt):"No expiry"}\n\nUsers can redeem this code from the selected channel dashboard.`,{parse_mode:"HTML",...promoManagerKeyboard()});
+}
+async function beginPromoCreation(ctx,channel) {
+  if(!(await ensurePromoAdmin(ctx,channel))) return ctx.answerCbQuery("Permission nahi hai.",{show_alert:true});
+  setSession(ctx,{action:"promo_reward",channel,admin:true});
+  await ctx.answerCbQuery();
+  return ctx.reply("🎁 Har successful redemption par kitna reward dena hai? Amount ₹ mein bhejein (₹0.01–₹100000). Cancel: /cancel");
+}
+async function processDueChannelPromoExpiries() {
+  try {
+    const now=encodeURIComponent(new Date().toISOString());
+    await supabaseTable(`zyntra_channel_promos?status=eq.active&ends_at=lte.${now}`,{
+      method:"PATCH",body:{status:"expired",updated_at:new Date().toISOString()}
+    });
+  } catch(e) {
+    console.error("Promo expiry sweep:",e?.message||e);
+  }
+}
+async function redeemChannelPromo(ctx,session,rawCode) {
+  const code=String(rawCode||"").trim().toUpperCase();
+  if(!/^[A-Z0-9_-]{4,32}$/.test(code)) return ctx.reply("❌ Valid promo code bhejein.");
+  const result=await supabaseRpc("zyntra_claim_channel_promo",{
+    p_channel_id:Number(session.channel.id),p_telegram_id:String(ctx.from.id),p_promo_code:code
+  });
+  sessions.delete(String(ctx.from.id));
+  if(!result?.ok) {
+    const messages={
+      PROMO_NOT_FOUND:"❌ Is channel ke liye ye promo code nahi mila.",
+      PROMO_NOT_STARTED:"⏳ Ye promo abhi start nahi hua hai.",
+      PROMO_EXPIRED:"⌛ Is promo ki validity khatam ho gayi hai.",
+      PROMO_INACTIVE:"❌ Ye promo ab active nahi hai.",
+      PROMO_LIMIT_REACHED:"❌ Is promo ke saare uses complete ho chuke hain.",
+      PROMO_ALREADY_REDEEMED:"⚠️ Aap is promo ko pehle hi redeem kar chuke hain.",
+      CHANNEL_NOT_JOINED:"❌ Pehle selected channel join karein, phir redeem karein."
+    };
+    return ctx.reply(messages[result?.code]||"❌ Promo redeem nahi ho saka. Dobara try karein.");
+  }
+  return ctx.reply(`🎉 Promo successfully redeemed!\n\nWallet credited: ₹${Number(result.reward_amount).toFixed(2)}\nNew balance: ₹${Number(result.new_balance).toFixed(2)}`);
+}
+/* ---------------- END CHANNEL PROMO REWARDS ---------------- */
+
 bot.action(/^scanner_cfg:(\d+)$/, async ctx => {
   if (!isOwner(ctx)) return ctx.answerCbQuery('Owner only',{show_alert:true});
   const channels = await loadOwnerChannels(); const channel = channels.find(c=>String(c.id)===ctx.match[1]);
@@ -1780,6 +1884,49 @@ bot.action(/^dep_reject:(\d+)$/, async ctx => {
 });
 // ---------------- END DEPOSIT MODULE ----------------
 
+
+// Channel-admin-only promo callbacks.
+bot.action("promo_create",async ctx=>{const s=getSession(ctx);return beginPromoCreation(ctx,s?.channel);});
+bot.action("promo_list",async ctx=>{
+  const s=getSession(ctx);
+  if(!s?.channel) return ctx.answerCbQuery("Channel session expire ho gaya.",{show_alert:true});
+  try{return await showChannelPromos(ctx,s.channel);}
+  catch(e){console.error("Promo list:",e);return ctx.answerCbQuery("Promo list load nahi hui.",{show_alert:true});}
+});
+bot.action("promo_back",async ctx=>{
+  const s=getSession(ctx);
+  if(!s?.channel) return ctx.answerCbQuery("Channel session expire ho gaya.",{show_alert:true});
+  await ctx.answerCbQuery();
+  setSession(ctx,{action:"active_channel",channel:s.channel,admin:true});
+  return ctx.reply(`🛡️ ADMIN PANEL\n\nChannel: ${s.channel.channel_name}`,channelAdminKeyboard());
+});
+bot.action(/^promo_mode:(normal|scheduled)$/,async ctx=>{
+  const s=getSession(ctx);
+  if(!s||s.action!=="promo_mode"||!(await ensurePromoAdmin(ctx,s.channel))) return ctx.answerCbQuery("Permission/session error.",{show_alert:true});
+  await ctx.answerCbQuery();
+  if(ctx.match[1]==="normal") return createChannelPromo(ctx,{...s,startsAt:null,endsAt:null});
+  setSession(ctx,{...s,action:"promo_start"});
+  return ctx.reply("📅 Promo start date/time bhejein (India time). Format: YYYY-MM-DD HH:mm\nExample: 2026-12-20 18:30");
+});
+bot.action(/^promo_disable:(\d+)$/,async ctx=>{
+  const s=getSession(ctx),id=Number(ctx.match[1]);
+  if(!s?.channel||!(await ensurePromoAdmin(ctx,s.channel))) return ctx.answerCbQuery("Permission nahi hai.",{show_alert:true});
+  try{
+    await supabaseTable(`zyntra_channel_promos?id=eq.${id}&channel_id=eq.${Number(s.channel.id)}&status=eq.active`,{method:"PATCH",body:{status:"inactive",updated_at:new Date().toISOString()}});
+    await ctx.answerCbQuery("Promo stopped");
+    return showChannelPromos(ctx,s.channel);
+  }catch(e){console.error("Promo disable:",e);return ctx.answerCbQuery("Promo stop nahi hua.",{show_alert:true});}
+});
+bot.action(/^promo_edit:(\d+)$/,async ctx=>{
+  const s=getSession(ctx),id=Number(ctx.match[1]);
+  if(!s?.channel||!(await ensurePromoAdmin(ctx,s.channel))) return ctx.answerCbQuery("Permission nahi hai.",{show_alert:true});
+  const rows=await supabaseTable(`zyntra_channel_promos?select=id,reward_amount,max_redemptions,redeemed_count&channel_id=eq.${Number(s.channel.id)}&id=eq.${id}&status=eq.active&limit=1`);
+  const p=rows?.[0];
+  if(!p) return ctx.answerCbQuery("Promo available nahi hai.",{show_alert:true});
+  await ctx.answerCbQuery();
+  setSession(ctx,{action:"promo_edit_reward",channel:s.channel,admin:true,promoId:id,redeemedCount:Number(p.redeemed_count||0)});
+  return ctx.reply(`Current reward ₹${Number(p.reward_amount).toFixed(2)}. Naya reward amount ₹ mein bhejein:`);
+});
 
 // ---------------- OWNER MANAGEMENT MODULE CALLBACKS ----------------
 async function ownerOnlyCallback(ctx) {
@@ -2770,14 +2917,61 @@ bot.on("text", async ctx => {
     const adminSession = Boolean(session.admin && session.channel) &&
       await isChannelPaymentAdmin(uid, session.channel.id).catch(() => false);
     const userDepositSession = ["deposit_amount", "deposit_screenshot"].includes(session.action);
+    const userPromoSession = session.action === "promo_redeem_code";
     const userContestSession = session.action === 'contest_register_name';
     const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason"].includes(session.action) &&
       await isChannelPaymentAdmin(uid, session.request?.channel_id).catch(() => false);
 
-    if (!isOwner(ctx) && !adminSession && !userDepositSession && !userContestSession && !authorizedDepositReview &&
+    if (!isOwner(ctx) && !adminSession && !userDepositSession && !userPromoSession && !userContestSession && !authorizedDepositReview &&
       session.action !== "active_channel" && session.action !== "user_channel_pick" && session.action !== "announcement_comment") {
       sessions.delete(uid);
       return ctx.reply("❌ Is action ki permission nahi hai. Menu se option dobara select karein.");
+    }
+
+    if(session.action==="promo_reward"){
+      const amount=Number(text);
+      if(!Number.isFinite(amount)||amount<0.01||amount>100000||Math.round(amount*100)!==amount*100) return ctx.reply("❌ ₹0.01 se ₹100000 tak valid amount bhejein.");
+      setSession(ctx,{...session,action:"promo_max_uses",rewardAmount:amount});
+      return ctx.reply("Maximum kitne users is promo ko redeem kar sakenge? 1 se 100000 tak number bhejein:");
+    }
+    if(session.action==="promo_max_uses"){
+      const n=Number(text);
+      if(!Number.isInteger(n)||n<1||n>100000) return ctx.reply("❌ 1 se 100000 tak valid maximum users bhejein.");
+      setSession(ctx,{...session,action:"promo_mode",maxRedemptions:n});
+      return ctx.reply("Promo type select karein:",Markup.inlineKeyboard([
+        [Markup.button.callback("♾️ Normal — No expiry","promo_mode:normal")],
+        [Markup.button.callback("📅 Scheduled — Start & End","promo_mode:scheduled")]
+      ]));
+    }
+    if(session.action==="promo_start"){
+      const start=parseIndiaPromoDateTime(text);
+      if(!start||new Date(start).getTime()<=Date.now()) return ctx.reply("❌ Future date/time bhejein. Format: YYYY-MM-DD HH:mm");
+      setSession(ctx,{...session,action:"promo_end",startsAt:start});
+      return ctx.reply("📅 Promo end date/time bhejein (India time). Start ke baad ka time hona chahiye. Format: YYYY-MM-DD HH:mm");
+    }
+    if(session.action==="promo_end"){
+      const end=parseIndiaPromoDateTime(text);
+      if(!end||new Date(end).getTime()<=new Date(session.startsAt).getTime()) return ctx.reply("❌ End date/time start se baad ka hona chahiye. Format: YYYY-MM-DD HH:mm");
+      return createChannelPromo(ctx,{...session,endsAt:end});
+    }
+    if(session.action==="promo_redeem_code"){
+      if(!session.channel?.id){sessions.delete(uid);return ctx.reply("Pehle channel select karein.");}
+      try{return await redeemChannelPromo(ctx,session,text);}
+      catch(e){console.error("Promo redeem:",e);return ctx.reply("❌ Promo redeem nahi ho saka. Thodi der baad try karein.");}
+    }
+    if(session.action==="promo_edit_reward"){
+      const amount=Number(text);
+      if(!Number.isFinite(amount)||amount<0.01||amount>100000||Math.round(amount*100)!==amount*100) return ctx.reply("❌ ₹0.01 se ₹100000 tak valid amount bhejein.");
+      setSession(ctx,{...session,action:"promo_edit_limit",newReward:amount});
+      return ctx.reply(`Maximum users ka naya total limit bhejein. Ye ${session.redeemedCount} users se kam nahi ho sakta:`);
+    }
+    if(session.action==="promo_edit_limit"){
+      const n=Number(text);
+      if(!Number.isInteger(n)||n<session.redeemedCount||n>100000) return ctx.reply(`❌ ${session.redeemedCount} ya usse zyada aur 100000 tak number bhejein.`);
+      if(!(await ensurePromoAdmin(ctx,session.channel))){sessions.delete(uid);return ctx.reply("Permission nahi hai.");}
+      await supabaseTable(`zyntra_channel_promos?id=eq.${session.promoId}&channel_id=eq.${Number(session.channel.id)}&status=eq.active`,{method:"PATCH",body:{reward_amount:session.newReward,max_redemptions:n,updated_at:new Date().toISOString()}});
+      setSession(ctx,{action:"active_channel",channel:session.channel,admin:true});
+      return ctx.reply("✅ Promo update ho gaya.",promoManagerKeyboard());
     }
 
     if (session.action === 'contest_title') {
@@ -3223,6 +3417,16 @@ bot.on("text", async ctx => {
   }
   if (key === "Check Balance") return showWalletBalance(ctx, active?.channel);
   if (key === "Wallet History") return showWalletHistory(ctx, active?.channel);
+  if (key === "Redeem Promo") {
+    if (!active?.channel) return ctx.reply("Pehle channel select karein.");
+    setSession(ctx,{action:"promo_redeem_code",channel:active.channel,admin:false});
+    return ctx.reply(`🎟️ ${active.channel.channel_name} ka promo code bhejein. Ek user ek promo ko sirf ek baar redeem kar sakta hai. Cancel: /cancel`);
+  }
+  if (key === "Promo Manager") {
+    if (!active?.channel) return ctx.reply("Pehle channel select karein.");
+    if (isOwner(ctx)) return ctx.reply("❌ Promo Manager sirf assigned channel admins ke liye hai.");
+    return showPromoManager(ctx,active.channel);
+  }
 
   if (isOwner(ctx)) {
     try {
@@ -3571,6 +3775,9 @@ const server = app.listen(PORT, async () => {
     await processDueAnnouncementDeletions();
     const announcementDeleteTimer = setInterval(processDueAnnouncementDeletions, 60 * 1000);
     announcementDeleteTimer.unref?.();
+    await processDueChannelPromoExpiries();
+    const promoExpiryTimer = setInterval(processDueChannelPromoExpiries, 60 * 1000);
+    promoExpiryTimer.unref?.();
     const contestDeadlineTimer = setInterval(processDueContestEnds, 60 * 1000);
     contestDeadlineTimer.unref?.();
     await processDueContestEnds();
