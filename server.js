@@ -1778,13 +1778,13 @@ bot.action(/^dep_approve:(\d+)$/, async ctx => {
     const rows=await supabaseTable(`zyntra_deposit_requests?select=*&id=eq.${ctx.match[1]}&limit=1`); const r=rows[0];
     if(!r) return ctx.answerCbQuery('Request nahi mili',{show_alert:true});
     if(!(await isChannelPaymentAdmin(ctx.from.id,r.channel_id))) return ctx.answerCbQuery('Is channel ke admin nahi hain',{show_alert:true});
-    if(r.status!=='pending') return ctx.answerCbQuery('Request already processed',{show_alert:true});
-    setSession(ctx,{action:'deposit_approve_confirm',request:r});
+    if(r.status!=='pending') { await ctx.editMessageReplyMarkup({inline_keyboard:[]}).catch(()=>{}); return ctx.answerCbQuery(r.status==='approved'?'ALREADY APPROVED':'ALREADY REJECTED',{show_alert:true}); }
+    setSession(ctx,{action:'deposit_approve_confirm',request:r,review_chat_id:ctx.chat.id,review_message_id:ctx.callbackQuery.message.message_id});
     await ctx.answerCbQuery(); return ctx.reply(`Bank/UPI transaction verify karne ke baad exact CONFIRM ${r.id} bhejein. Amount ₹${Number(r.amount).toFixed(2)} hai. Cancel: /cancel`);
   } catch(e){console.error(e);return ctx.answerCbQuery('Database error',{show_alert:true});}
 });
 bot.action(/^dep_reject:(\d+)$/, async ctx => {
-  try { const rows=await supabaseTable(`zyntra_deposit_requests?select=*&id=eq.${ctx.match[1]}&limit=1`); const r=rows[0]; if(!r)return ctx.answerCbQuery('Not found',{show_alert:true}); if(!(await isChannelPaymentAdmin(ctx.from.id,r.channel_id)))return ctx.answerCbQuery('Not authorized',{show_alert:true}); setSession(ctx,{action:'deposit_reject_reason',request:r}); await ctx.answerCbQuery(); return ctx.reply(`Request #${r.id} reject karne ka reason bhejein:`); } catch(e){console.error(e);return ctx.answerCbQuery('Error',{show_alert:true});}
+  try { const rows=await supabaseTable(`zyntra_deposit_requests?select=*&id=eq.${ctx.match[1]}&limit=1`); const r=rows[0]; if(!r)return ctx.answerCbQuery('Not found',{show_alert:true}); if(!(await isChannelPaymentAdmin(ctx.from.id,r.channel_id)))return ctx.answerCbQuery('Not authorized',{show_alert:true}); if(r.status!=='pending'){await ctx.editMessageReplyMarkup({inline_keyboard:[]}).catch(()=>{});return ctx.answerCbQuery(r.status==='approved'?'ALREADY APPROVED':'ALREADY REJECTED',{show_alert:true});} setSession(ctx,{action:'deposit_reject_reason',request:r,review_chat_id:ctx.chat.id,review_message_id:ctx.callbackQuery.message.message_id}); await ctx.answerCbQuery(); return ctx.reply(`Request #${r.id} reject karne ka reason bhejein:`); } catch(e){console.error(e);return ctx.answerCbQuery('Error',{show_alert:true});}
 });
 // ---------------- END DEPOSIT MODULE ----------------
 
@@ -2045,7 +2045,9 @@ async function renderContestRegistrationPost(contest) {
   const link = await contestChannelLink(channel);
   const botLink = contestBotLink(`contest_${contest.id}`);
   const end = new Date(contest.end_at).toLocaleString('en-IN', { timeZone:'Asia/Kolkata', hour12:true, hour:'2-digit', minute:'2-digit', day:'2-digit', month:'2-digit', year:'numeric' });
-  const text = `🏆 <b>${contestHtml(contest.title)}</b>\n\n🎁 <b>PRIZE:</b> ${contestHtml(contest.prize_details)}\n🎯 <b>TARGET:</b> ${Number(contest.target_votes)} Votes\n⏰ <b>LAST DATE:</b> ${contestHtml(end)}\n\n📝 Register karne ke liye neeche button dabayein. Registration ke baad aapka voting post isi channel par publish hoga.\n\n📢 ${link ? `<a href="${contestHtml(link)}">Contest Channel</a>` : 'Contest channel link unavailable — admin invite permission check karein.'}\n🤖 <a href="${contestBotLink('menu')}">Bot</a>`;
+  const paidRate = Number(contest.paid_vote_rate || 0);
+  const paidLine = paidRate > 0 ? `💸 <b>PAID VOTES:</b> ₹1 = ${formatContestVotes(paidRate)} vote(s)` : '💸 <b>PAID VOTES:</b> OFF';
+  const text = `🏆 <b>${contestHtml(contest.title)}</b>\n\n🎁 <b>PRIZE:</b> ${contestHtml(contest.prize_details)}\n🎯 <b>TARGET:</b> ${Number(contest.target_votes)} Votes\n${paidLine}\n⏰ <b>LAST DATE:</b> ${contestHtml(end)}\n\n📝 Register karne ke liye neeche button dabayein. Registration ke baad aapka voting post isi channel par publish hoga.\n\n📢 ${link ? `<a href="${contestHtml(link)}">Contest Channel</a>` : 'Contest channel link unavailable — admin invite permission check karein.'}\n🤖 <a href="${contestBotLink('menu')}">Bot</a>`;
   const message = await bot.telegram.sendMessage(channel.channel_id, text, { parse_mode:'HTML', ...Markup.inlineKeyboard([[Markup.button.url('📝 Register Now', botLink)]]) });
   await saveContestPost(contest, 'registration', message);
   return message;
@@ -2216,7 +2218,6 @@ async function showContestManager(ctx, channel) {
   const contest = await getActiveContest(channel.id);
   const rows = [];
   if (contest) {
-    rows.push([Markup.button.callback(`💸 Set Paid Vote Rate`, `contest_paid_rate:${contest.id}`)]);
     rows.push([Markup.button.callback('🗑️ Delete Post & Stop Contest', `contest_delete:${contest.id}`)]);
     rows.push([Markup.button.callback('🔄 Refresh Posts', `contest_refresh:${contest.id}`)]);
     rows.push([Markup.button.callback('📊 Contest Report', `contest_report:${contest.id}`)]);
@@ -2264,15 +2265,6 @@ bot.action(/^contest_create:(\d+)$/, async ctx => {
   if (!channel) return ctx.answerCbQuery('Channel nahi mila.', { show_alert:true });
   return startContestWizard(ctx, channel);
 });
-bot.action(/^contest_paid_rate:(\d+)$/, async ctx => {
-  const contest = await getContest(Number(ctx.match[1]));
-  if (!contest || !(await isChannelPaymentAdmin(ctx.from.id, contest.channel_id))) return ctx.answerCbQuery('Permission nahi hai.', { show_alert:true });
-  if (!contest.registration_open || !['registration_open','voting_open'].includes(contest.status)) return ctx.answerCbQuery('Registration OFF hai. Paid Add Votes bhi OFF rahega.', { show_alert:true });
-  const channel = await refreshChannel(contest.channel_id);
-  setSession(ctx, { action:'contest_paid_rate', channel, admin:true, contest_id:contest.id });
-  await ctx.answerCbQuery();
-  return ctx.reply('💸 Paid Votes rate set karein. ₹1 ke badle kitne votes milenge?\nExamples: 1, 1.5, 2\nOFF karne ke liye 0 bhejein.');
-});
 async function deleteActiveContest(ctx, contestId) {
   const id=Number(contestId), c=await getContest(id);
   if (!c || !(await isChannelPaymentAdmin(ctx.from.id,c.channel_id))) {
@@ -2290,10 +2282,11 @@ async function deleteActiveContest(ctx, contestId) {
     if (ctx.callbackQuery) return ctx.answerCbQuery(msg,{show_alert:true});
     return ctx.reply('❌ '+msg);
   }
-  await supabaseTable(`zyntra_contests?id=eq.${id}&status=in.(registration_open,voting_open)`,{method:'PATCH',body:{status:'cancelled',registration_open:false,voting_open:false}});
+  const refund=await supabaseRpc('zyntra_cancel_contest_and_refund_paid_votes',{p_contest_id:id,p_admin_telegram_id:String(ctx.from.id)});
+  if(!refund?.ok) throw new Error(`CONTEST_REFUND_FAILED:${refund?.code||'UNKNOWN'}`);
   await supabaseTable(`zyntra_contest_posts?contest_id=eq.${id}&is_current=eq.true`,{method:'PATCH',body:{is_current:false,deleted_at:new Date().toISOString()}});
-  if (ctx.callbackQuery) { await ctx.answerCbQuery('Contest deleted.'); return ctx.reply('✅ Contest ke registration aur voting posts delete ho gaye. Registration/voting OFF. Ye deleted contest Previous Results mein nahi aayega.',channelAdminKeyboard()); }
-  return ctx.reply('✅ Contest ke registration aur voting posts delete ho gaye. Registration/voting OFF. Ye deleted contest Previous Results mein nahi aayega.',channelAdminKeyboard());
+  if (ctx.callbackQuery) { await ctx.answerCbQuery('Contest deleted.'); return ctx.reply(`✅ Contest delete ho gaya. Registration/voting OFF. Paid vote buyers ko ₹${Number(refund.total_refunded||0).toFixed(2)} total refund kar diya gaya. Ye contest Previous Results mein nahi aayega.`,channelAdminKeyboard()); }
+  return ctx.reply(`✅ Contest delete ho gaya. Registration/voting OFF. Paid vote buyers ko ₹${Number(refund.total_refunded||0).toFixed(2)} total refund kar diya gaya. Ye contest Previous Results mein nahi aayega.`,channelAdminKeyboard());
 }
 async function refreshActiveContest(ctx, contestId) {
   const id=Number(contestId), c=await getContest(id);
@@ -2927,15 +2920,6 @@ bot.on("text", async ctx => {
       return ctx.reply("✅ Promo update ho gaya.",promoManagerKeyboard());
     }
 
-    if (session.action === 'contest_paid_rate') {
-      const rate=Number(text);
-      if(!Number.isFinite(rate)||rate<0||rate>1000||Math.round(rate*100)!==rate*100) return ctx.reply('0 se 1000 tak valid rate bhejein. Maximum 2 decimal places. Example: 1.5');
-      const contest=await getContest(session.contest_id);
-      if(!contest || !contest.registration_open || !['registration_open','voting_open'].includes(contest.status)) { sessions.delete(uid); return ctx.reply('Registration OFF ho chuki hai. Paid Add Votes OFF hai.'); }
-      await supabaseTable(`zyntra_contests?id=eq.${Number(contest.id)}&channel_id=eq.${Number(session.channel.id)}`,{method:'PATCH',body:{paid_vote_rate:rate}});
-      sessions.set(uid,{action:'active_channel',channel:session.channel,admin:true});
-      return ctx.reply(`✅ Paid Vote Rate save ho gaya.\n₹1 = ${formatContestVotes(rate)} vote(s)\nPaid Add Votes: ${rate>0?'🟢 ON':'🔴 OFF'}`,channelAdminKeyboard());
-    }
     if (session.action === 'paid_vote_amount') {
       const amount=Number(text);
       if(!Number.isFinite(amount)||amount<=0||amount>100000||Math.round(amount*100)!==amount*100) return ctx.reply('❌ ₹0.01 se ₹100000 tak valid amount bhejein (maximum 2 decimal places).');
@@ -2988,7 +2972,13 @@ bot.on("text", async ctx => {
     }
     if (session.action === 'contest_target') {
       const n=Number(text); if(!Number.isInteger(n)||n<1||n>1000000) return ctx.reply('Valid target number bhejein.');
-      setSession(ctx,{...session,action:'contest_end',target_votes:n}); return ctx.reply('End date/time bhejein (India time). Format: YYYY-MM-DD hh:mm AM/PM\nExample: 2026-12-31 08:30 PM');
+      setSession(ctx,{...session,action:'contest_paid_rate_create',target_votes:n}); return ctx.reply('💸 Paid Votes rate set karein. ₹1 mein kitne votes milenge?\nExamples: 1, 1.5, 2\nPaid Votes OFF ke liye 0 bhejein:');
+    }
+    if (session.action === 'contest_paid_rate_create') {
+      const rate=Number(text);
+      if(!Number.isFinite(rate)||rate<0||rate>100000||Math.round(rate*100)!==rate*100) return ctx.reply('Valid rate bhejein: 0, 1, 1.5, 2 etc.');
+      setSession(ctx,{...session,action:'contest_end',paid_vote_rate:rate});
+      return ctx.reply('End date/time bhejein (India time). Format: YYYY-MM-DD hh:mm AM/PM\nExample: 2026-12-31 08:30 PM');
     }
     if (session.action === 'contest_end') {
       const m=text.match(/^(\d{4})-(\d{2})-(\d{2})\s+(0?[1-9]|1[0-2]):([0-5]\d)\s*(AM|PM)$/i);
@@ -3006,10 +2996,10 @@ bot.on("text", async ctx => {
       if(!/^@[A-Za-z0-9_]{5,32}$/.test(text)) return ctx.reply('Valid Telegram username @ ke saath bhejein.');
       const active=await getActiveContest(session.channel.id);
       if(active){sessions.delete(uid);return ctx.reply('Is channel par already active contest hai.');}
-      const rows=await supabaseTable('zyntra_contests',{method:'POST',body:{channel_id:session.channel.id,title:session.title,prize_details:session.prize_details,target_votes:session.target_votes,end_at:session.end_at,prize_contact_username:text,status:'registration_open',registration_open:true,voting_open:false,created_by:uid}});
+      const rows=await supabaseTable('zyntra_contests',{method:'POST',body:{channel_id:session.channel.id,title:session.title,prize_details:session.prize_details,target_votes:session.target_votes,end_at:session.end_at,prize_contact_username:text,paid_vote_rate:Number(session.paid_vote_rate||0),status:'registration_open',registration_open:true,voting_open:false,created_by:uid}});
       const contest=rows?.[0]; if(!contest) throw new Error('CONTEST_CREATE_FAILED');
       try { await renderContestRegistrationPost(contest); } catch(e) { console.error('Contest registration post publish failed; contest kept open for retry:', e?.description || e?.message || e); throw e; }
-      sessions.delete(uid); return ctx.reply(`✅ Contest post publish ho gaya.\\nChannel: ${session.channel.channel_name}\\nTitle: ${contest.title}\\nPaid Add Votes: OFF`,channelAdminKeyboard());
+      sessions.delete(uid); return ctx.reply(`✅ Contest post publish ho gaya.\\nChannel: ${session.channel.channel_name}\\nTitle: ${contest.title}\\nPaid Add Votes: ${Number(contest.paid_vote_rate||0)>0?`ON (₹1 = ${formatContestVotes(contest.paid_vote_rate)} vote(s))`:'OFF'}`,channelAdminKeyboard());
     }
     if (session.action === 'contest_register_name') {
       const name=text.trim(); if(name.length<2||name.length>60) return ctx.reply('Name 2–60 characters ka bhejein.');
@@ -3044,17 +3034,29 @@ bot.on("text", async ctx => {
     }
     if(session.action==='deposit_approve_confirm') {
       const r=session.request; if(text!==`CONFIRM ${r.id}`) return ctx.reply(`Exact bhejein: CONFIRM ${r.id}`);
-      const current=await supabaseTable(`zyntra_deposit_requests?select=*&id=eq.${r.id}&limit=1`);
-      if(!current[0]||current[0].status!=='pending') {sessions.delete(uid);return ctx.reply('Request already processed.');}
-      await supabaseRpc('zyntra_approve_deposit',{p_request_id:r.id,p_admin_telegram_id:uid}); sessions.delete(uid);
+      const review=await supabaseRpc('zyntra_review_deposit_once',{p_request_id:r.id,p_admin_telegram_id:uid,p_action:'approve',p_reason:null});
+      sessions.delete(uid);
+      if(!review?.ok) {
+        const status=review?.status||'processed';
+        if(session.review_chat_id&&session.review_message_id) await bot.telegram.editMessageReplyMarkup(session.review_chat_id,session.review_message_id,{inline_keyboard:[]}).catch(()=>{});
+        return ctx.reply(status==='approved'?'ℹ️ ALREADY APPROVED — is request par pehle hi approval ho chuka hai.':'ℹ️ ALREADY REJECTED — ye request pehle hi reject ho chuki hai.');
+      }
+      if(session.review_chat_id&&session.review_message_id) await bot.telegram.editMessageReplyMarkup(session.review_chat_id,session.review_message_id,{inline_keyboard:[]}).catch(()=>{});
       await bot.telegram.sendMessage(r.telegram_id,`✅ Aapka ₹${Number(r.amount).toFixed(2)} deposit approve ho gaya aur wallet mein credit kar diya gaya.`);
-      return ctx.reply('✅ Deposit approve aur wallet credit ho gaya. Bank record verify kiya hona chahiye.',isOwner(ctx)?ownerKeyboard():channelAdminKeyboard());
+      return ctx.reply('✅ Deposit APPROVED aur wallet credit ho gaya.',isOwner(ctx)?ownerKeyboard():channelAdminKeyboard());
     }
     if(session.action==='deposit_reject_reason') {
       const r=session.request; if(text.length<3) return ctx.reply('Rejection reason detail mein bhejein.');
-      await supabaseTable(`zyntra_deposit_requests?id=eq.${r.id}`,{method:'PATCH',body:{status:'rejected',rejection_reason:text.slice(0,500),reviewed_by:uid,reviewed_at:new Date().toISOString()}});
-      sessions.delete(uid); await bot.telegram.sendMessage(r.telegram_id,`❌ Aapka ₹${Number(r.amount).toFixed(2)} deposit reject hua.\nReason: ${text.slice(0,500)}`);
-      return ctx.reply('❌ Request reject kar di gayi.',isOwner(ctx)?ownerKeyboard():channelAdminKeyboard());
+      const review=await supabaseRpc('zyntra_review_deposit_once',{p_request_id:r.id,p_admin_telegram_id:uid,p_action:'reject',p_reason:text.slice(0,500)});
+      sessions.delete(uid);
+      if(!review?.ok) {
+        const status=review?.status||'processed';
+        if(session.review_chat_id&&session.review_message_id) await bot.telegram.editMessageReplyMarkup(session.review_chat_id,session.review_message_id,{inline_keyboard:[]}).catch(()=>{});
+        return ctx.reply(status==='approved'?'ℹ️ ALREADY APPROVED — is request ko reject nahi kiya ja sakta.':'ℹ️ ALREADY REJECTED — is request par pehle hi rejection ho chuka hai.');
+      }
+      if(session.review_chat_id&&session.review_message_id) await bot.telegram.editMessageReplyMarkup(session.review_chat_id,session.review_message_id,{inline_keyboard:[]}).catch(()=>{});
+      await bot.telegram.sendMessage(r.telegram_id,`❌ Aapka ₹${Number(r.amount).toFixed(2)} deposit REJECTED hua.\nReason: ${text.slice(0,500)}`);
+      return ctx.reply('❌ Deposit REJECTED. Is request par dobara action nahi ho sakta.',isOwner(ctx)?ownerKeyboard():channelAdminKeyboard());
     }
 
     if (session.action === "confirm_channel_removal") {
