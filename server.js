@@ -2193,7 +2193,10 @@ async function showChannelContestReport(ctx, channel) {
   await supabaseTable('zyntra_channel_reports', {method:'POST',body:{channel_id:channel.id,contest_id:contest?.id||null,report_type:'channel_detailed_summary',created_by:String(ctx.from.id),report_data:reportData}});
   const rankingText = ranking.length ? ranking.slice(0, 10).map((p,i) => `${i+1}. ${p.participant_name} — ${p.votes} vote(s)`).join('\n') : 'Abhi koi participant nahi hai.';
   const previousText = (results || []).length ? results.map((r,i) => `${i+1}. ${r.winner_name} — ${r.total_votes} vote(s)`).join('\n') : 'No previous results';
-  return ctx.reply(`📈 CHANNEL REPORT\n\nChannel: ${channel.channel_name}\nActive contest: ${contest?.title||'None'}\nStatus: ${contest?.status||'—'}\nParticipants: ${participants?.length||0}\nActive votes: ${votes?.length||0}\nCurrent contest posts: ${posts?.length||0}\n\n🏅 PARTICIPANT VOTE SUMMARY\n${rankingText}\n\n📜 LAST 5 RESULTS\n${previousText}\n\nPaid Add Votes: OFF`, channelAdminKeyboard());
+  const paidStatus = contest && contest.registration_open && Number(contest.paid_vote_rate || 0) > 0
+    ? `ON (₹1 = ${formatContestVotes(contest.paid_vote_rate)} vote(s))`
+    : 'OFF';
+  return ctx.reply(`📈 CHANNEL REPORT\n\nChannel: ${channel.channel_name}\nActive contest: ${contest?.title||'None'}\nStatus: ${contest?.status||'—'}\nParticipants: ${participants?.length||0}\nActive votes: ${votes?.length||0}\nCurrent contest posts: ${posts?.length||0}\n\n🏅 PARTICIPANT VOTE SUMMARY\n${rankingText}\n\n📜 LAST 5 RESULTS\n${previousText}\n\nPaid Add Votes: ${paidStatus}`, channelAdminKeyboard());
 }
 
 async function deleteContestPostsSafely(posts) {
@@ -2335,9 +2338,9 @@ bot.action(/^contest_voting_toggle:(\d+)$/, async ctx => {
     }
     const next = !Boolean(contest.voting_open);
     const updated = await supabaseTable(`zyntra_contests?id=eq.${id}`, {
-      method: 'PATCH', body: { voting_open: next, status: next ? 'voting_open' : 'registration_open' }
+      method: 'PATCH', body: { registration_open: next, voting_open: next, status: next ? 'voting_open' : 'registration_open' }
     });
-    await ctx.answerCbQuery(next ? 'Voting ON ho gayi.' : 'Voting OFF ho gayi.');
+    await ctx.answerCbQuery(next ? 'Registration & Voting (Free + Paid) ON ho gayi.' : 'Registration & Voting (Free + Paid) OFF ho gayi.');
     return showContestManager(ctx, channel);
   } catch (e) {
     console.error('Contest voting toggle:', e);
@@ -2366,7 +2369,10 @@ bot.action(/^contest_report:(\d+)$/, async ctx => {
   const votes=await supabaseTable(`zyntra_contest_votes?select=id&contest_id=eq.${id}&is_active=eq.true`);
   const posts=await getContestPosts(id);
   await supabaseTable('zyntra_channel_reports',{method:'POST',body:{channel_id:c.channel_id,contest_id:id,report_type:'contest_summary',created_by:String(ctx.from.id),report_data:{title:c.title,status:c.status,participants:participants?.length||0,active_votes:votes?.length||0,posts:posts?.length||0}}});
-  await ctx.answerCbQuery(); return ctx.reply(`📈 CHANNEL REPORT\n\nContest: ${c.title}\nStatus: ${c.status}\nParticipants: ${participants?.length||0}\nActive votes: ${votes?.length||0}\nCurrent posts: ${posts?.length||0}\nPaid Add Votes: OFF`);
+  const paidStatus = c.registration_open && Number(c.paid_vote_rate || 0) > 0
+    ? `ON (₹1 = ${formatContestVotes(c.paid_vote_rate)} vote(s))`
+    : 'OFF';
+  await ctx.answerCbQuery(); return ctx.reply(`📈 CHANNEL REPORT\n\nContest: ${c.title}\nStatus: ${c.status}\nParticipants: ${participants?.length||0}\nActive votes: ${votes?.length||0}\nCurrent posts: ${posts?.length||0}\nPaid Add Votes: ${paidStatus}`);
 });
 bot.action(/^paid_vote_participant:(\d+):(\d+)$/, async ctx => {
   try {
@@ -2390,7 +2396,7 @@ bot.action(/^contest_vote:(\d+):(\d+)$/, async ctx => {
   const contestId=Number(ctx.match[1]), participantId=Number(ctx.match[2]);
   try {
     const c=await getContest(contestId);
-    if(!c || !c.voting_open || !['registration_open','voting_open'].includes(c.status) || new Date(c.end_at).getTime()<=Date.now()) return ctx.answerCbQuery('Voting band hai.',{show_alert:true});
+    if(!c || !c.registration_open || !c.voting_open || !['registration_open','voting_open'].includes(c.status) || new Date(c.end_at).getTime()<=Date.now()) return ctx.answerCbQuery('Registration & Voting abhi band hai.',{show_alert:true});
     const member=await contestMembership(ctx.from.id,c);
     if(!member.ok) return ctx.answerCbQuery('Pehle contest channel join karein. Channel leave karne par vote remove ho jata hai.',{show_alert:true});
     const person=await supabaseTable(`zyntra_contest_participants?select=id&contest_id=eq.${contestId}&id=eq.${participantId}&is_active=eq.true&limit=1`);
@@ -3431,6 +3437,9 @@ bot.on("text", async ctx => {
     setSession(ctx,{action:"promo_redeem_code",channel:active.channel,admin:false});
     return ctx.reply(`🎟️ ${active.channel.channel_name} ka promo code bhejein. Ek user ek promo ko sirf ek baar redeem kar sakta hai. Cancel: /cancel`);
   }
+  if (key === "Add Votes") {
+    return showPaidVoteParticipants(ctx, active?.channel);
+  }
   if (key === "Promo Manager") {
     if (!active?.channel) return ctx.reply("Pehle channel select karein.");
     return showPromoManager(ctx,active.channel);
@@ -3599,16 +3608,7 @@ bot.on("text", async ctx => {
       return registerActiveContestForChannel(ctx, active?.channel);
     }
 
-    if (key === "Add Votes") {
-      const contest = active?.channel?.id ? await getActiveContest(active.channel.id) : null;
-      if (!contest || !contest.registration_open || !["registration_open", "voting_open"].includes(contest.status) || new Date(contest.end_at).getTime() <= Date.now()) {
-        return ctx.reply("🔴 Add Votes abhi OFF hai. Reason: is channel par registration/active contest open nahi hai.");
-      }
-      if (!contest.voting_open) {
-        return ctx.reply("🟠 Registration ON hai, lekin voting abhi OFF hai. Admin ke Voting ON karne ke baad participant ke Vote button se free vote de sakte hain.");
-      }
-      return ctx.reply("🟢 Free Voting ON hai. Channel par participant ke Vote button ka use karke ek free vote dein. Paid vote purchase is bot mein enabled nahi hai.");
-    }
+
     if (key === "My Profile") return showUserProfile(ctx, active?.channel);
 
     if (
