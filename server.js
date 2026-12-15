@@ -740,7 +740,7 @@ async function showChannelDashboard(ctx, channel, admin = false) {
     : `\n\n⏸️ Channel paused hai.\nReason: ${channel.pause_reason || "Owner ne temporarily pause kiya hai."}`;
 
   return ctx.reply(
-    `📢 ${channel.channel_name}\n\n👤 User Dashboard\n\nChannel select ho gaya hai. Registration filhaal OFF hai.${statusLine}`,
+    `📢 ${channel.channel_name}\n\n👤 User Dashboard\n\nChannel select ho gaya hai.${statusLine}`,
     channelUserDashboardKeyboard(adminUser, ownerUser)
   );
 }
@@ -3600,7 +3600,14 @@ bot.on("text", async ctx => {
     }
 
     if (key === "Add Votes") {
-      return ctx.reply('🗳️ Free voting ke liye channel par participant ke Vote button ka use karein. Paid vote purchase yahan enabled nahi hai.');
+      const contest = active?.channel?.id ? await getActiveContest(active.channel.id) : null;
+      if (!contest || !contest.registration_open || !["registration_open", "voting_open"].includes(contest.status) || new Date(contest.end_at).getTime() <= Date.now()) {
+        return ctx.reply("🔴 Add Votes abhi OFF hai. Reason: is channel par registration/active contest open nahi hai.");
+      }
+      if (!contest.voting_open) {
+        return ctx.reply("🟠 Registration ON hai, lekin voting abhi OFF hai. Admin ke Voting ON karne ke baad participant ke Vote button se free vote de sakte hain.");
+      }
+      return ctx.reply("🟢 Free Voting ON hai. Channel par participant ke Vote button ka use karke ek free vote dein. Paid vote purchase is bot mein enabled nahi hai.");
     }
     if (key === "My Profile") return showUserProfile(ctx, active?.channel);
 
@@ -3616,9 +3623,19 @@ bot.on("text", async ctx => {
   const ownerMenuKeys = Object.values(BUTTONS.owner).map(cleanButton);
   const adminMenuKeys = Object.values(BUTTONS.admin).map(cleanButton);
   if (ownerMenuKeys.includes(key) || adminMenuKeys.includes(key)) {
-    return ctx.reply("ℹ️ Ye button/feature abhi enabled nahi hai. Isse koi panel automatically open nahi hoga.");
+    const reason = !isOwner(ctx)
+      ? "Ye Owner Panel ka button hai. Is feature ko sirf bot owner use kar sakta hai."
+      : key === "Channel Reports" && !active?.channel
+        ? "Pehle Owner Panel se channel select karein, phir Channel Reports kholein."
+        : key === "Contest Manager" && !active?.channel
+          ? "Pehle channel dashboard select karein. Contest Manager selected channel ke andar hi khulta hai."
+          : "Is button ka action is menu flow mein registered nahi hai. Button ko dobara kholne ke liye /start bhejein; agar issue rahe to server.js mein us button ka handler add/fix karna hoga.";
+    return ctx.reply(`⚠️ BUTTON ACTION NOT AVAILABLE\n\nButton: ${key}\nReason: ${reason}`, isOwner(ctx) ? ownerKeyboard() : userKeyboard());
   }
-  return ctx.reply("Menu se option select karein.");
+  if (isOwner(ctx)) {
+    return ctx.reply(`⚠️ OWNER MENU BUTTON MATCH NAHI HUA\n\nReceived: ${text}\nReason: Is text ka Owner Panel ke kisi registered button se match nahi hua. Owner Panel dobara kholkar wahi button dabayein.`, ownerKeyboard());
+  }
+  return ctx.reply(`⚠️ MENU OPTION MATCH NAHI HUA\n\nReceived: ${text}\nReason: Ye current dashboard ka registered option nahi hai. /start se dashboard refresh karein.`);
 });
 
 /* Specific pause buttons toggle */
