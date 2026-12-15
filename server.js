@@ -808,9 +808,7 @@ async function showMainMenu(ctx, forceChannelPick = false) {
 
     const allChannels = await getActiveChannels();
     const joined = await getJoinedChannels(ctx, allChannels);
-    const adminChannels = await getAdminChannels(ctx.from.id);
-    const adminJoined = joined.filter(c => adminChannels.some(a => String(a.id) === String(c.id)));
-    return showUserChannelPicker(ctx, allChannels, adminJoined.length ? adminJoined : joined);
+    return showUserChannelPicker(ctx, allChannels, joined);
   } catch (e) {
     console.error("User start:", e);
     return ctx.reply("App channels load nahi ho paaye. Thodi der baad /start karein.");
@@ -2222,6 +2220,7 @@ async function showContestManager(ctx, channel) {
     rows.push([Markup.button.callback('🔄 Refresh Posts', `contest_refresh:${contest.id}`)]);
     rows.push([Markup.button.callback('📊 Contest Report', `contest_report:${contest.id}`)]);
     rows.push([Markup.button.callback('📋 Create Updated Voter Table', `contest_leaderboard:${contest.id}`)]);
+    rows.push([Markup.button.callback(contest.voting_open ? '🔴 Voting OFF' : '🟢 Voting ON', `contest_voting_toggle:${contest.id}`)]);
   } else {
     rows.push([Markup.button.callback('➕ Create Contest Post', `contest_create:${channel.id}`)]);
   }
@@ -2238,6 +2237,15 @@ async function startContestWizard(ctx, channel) {
   await ctx.answerCbQuery();
   return ctx.reply('Contest ka title bhejein:');
 }
+async function registerActiveContestForChannel(ctx, channel) {
+  if (!channel) return ctx.reply('Pehle Switch Channel se apna channel select karein.');
+  const contest = await getActiveContest(channel.id);
+  if (!contest || !contest.registration_open || !['registration_open','voting_open'].includes(contest.status) || new Date(contest.end_at).getTime() <= Date.now()) {
+    return ctx.reply('🔴 Is channel par abhi registration open nahi hai.');
+  }
+  return registerContestStart(ctx, contest.id);
+}
+
 async function registerContestStart(ctx, contestId) {
   const contest = await getContest(contestId);
   if (!contest || !['registration_open','voting_open'].includes(contest.status) || !contest.registration_open || new Date(contest.end_at).getTime() <= Date.now()) return ctx.reply('❌ Is contest ki registration band hai.');
@@ -2314,6 +2322,29 @@ async function refreshActiveContest(ctx, contestId) {
 }
 bot.action(/^contest_delete:(\d+)$/, async ctx => deleteActiveContest(ctx, ctx.match[1]));
 bot.action(/^contest_refresh:(\d+)$/, async ctx => refreshActiveContest(ctx, ctx.match[1]));
+bot.action(/^contest_voting_toggle:(\d+)$/, async ctx => {
+  try {
+    const id = Number(ctx.match[1]);
+    const contest = await getContest(id);
+    if (!contest || !['registration_open','voting_open'].includes(contest.status)) {
+      return ctx.answerCbQuery('Active contest nahi mila.', { show_alert: true });
+    }
+    const channel = await refreshChannel(contest.channel_id);
+    if (!channel || !(await isChannelPaymentAdmin(ctx.from.id, channel.id))) {
+      return ctx.answerCbQuery('Permission nahi hai.', { show_alert: true });
+    }
+    const next = !Boolean(contest.voting_open);
+    const updated = await supabaseTable(`zyntra_contests?id=eq.${id}`, {
+      method: 'PATCH', body: { voting_open: next, status: next ? 'voting_open' : 'registration_open' }
+    });
+    await ctx.answerCbQuery(next ? 'Voting ON ho gayi.' : 'Voting OFF ho gayi.');
+    return showContestManager(ctx, channel);
+  } catch (e) {
+    console.error('Contest voting toggle:', e);
+    return ctx.answerCbQuery('Voting status update nahi ho saka.', { show_alert: true });
+  }
+});
+
 bot.action(/^contest_manager:(\d+)$/, async ctx => {
   const channel = await refreshChannel(Number(ctx.match[1]));
   if (!channel || !(await isChannelPaymentAdmin(ctx.from.id, channel.id))) return ctx.answerCbQuery('Permission nahi hai.',{show_alert:true});
@@ -2566,17 +2597,7 @@ bot.action("check_membership", async ctx => {
   try {
     const channels = await getActiveChannels();
     const joined = await getJoinedChannels(ctx, channels);
-    const adminChannels = await getAdminChannels(ctx.from.id);
-
-    const adminJoined = joined.filter(c =>
-      adminChannels.some(a => String(a.id) === String(c.id))
-    );
-
-    await showUserChannelPicker(
-      ctx,
-      channels,
-      adminJoined.length ? adminJoined : joined
-    );
+    await showUserChannelPicker(ctx, channels, joined);
 
   } catch (e) {
     console.error(e);
@@ -3575,11 +3596,11 @@ bot.on("text", async ctx => {
     }
 
     if (key === "Register Now") {
-      return ctx.reply("📝 Registration filhaal OFF hai.");
+      return registerActiveContestForChannel(ctx, active?.channel);
     }
 
     if (key === "Add Votes") {
-      return showPaidVoteParticipants(ctx, active?.channel);
+      return ctx.reply('🗳️ Free voting ke liye channel par participant ke Vote button ka use karein. Paid vote purchase yahan enabled nahi hai.');
     }
     if (key === "My Profile") return showUserProfile(ctx, active?.channel);
 
