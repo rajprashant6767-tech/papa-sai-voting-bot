@@ -1573,7 +1573,8 @@ async function createDepositRequest(ctx, session, photo) {
   }
 
   const req = rows[0];
-  sessions.delete(String(ctx.from.id));
+  if (session.channel) setSession(ctx, { action: "active_channel", channel: session.channel, admin: isOwner(ctx) });
+  else sessions.delete(String(ctx.from.id));
   const admins = await supabaseRpc("get_channel_admins_and_scanners", {
     p_channel_id: session.channel.id,
     p_admin_telegram_id: OWNER_ID
@@ -1746,7 +1747,8 @@ async function redeemChannelPromo(ctx,session,rawCode) {
   const result=await supabaseRpc("zyntra_claim_channel_promo",{
     p_channel_id:Number(session.channel.id),p_telegram_id:String(ctx.from.id),p_promo_code:code
   });
-  sessions.delete(String(ctx.from.id));
+  if (session.channel) setSession(ctx, { action: "active_channel", channel: session.channel, admin: isOwner(ctx) });
+  else sessions.delete(String(ctx.from.id));
   if(!result?.ok) {
     const messages={
       PROMO_NOT_FOUND:"❌ Is channel ke liye ye promo code nahi mila.",
@@ -2860,6 +2862,43 @@ bot.on('photo', async ctx => {
   }
 });
 
+
+async function resolveUserActiveChannel(ctx, uid, session) {
+  if (session?.channel) {
+    return { action: "active_channel", channel: session.channel, admin: Boolean(session.admin) };
+  }
+  if (session?.action === "active_channel" && session.channel) {
+    return session;
+  }
+  try {
+    const remembered = await supabaseTable(
+      `zyntra_user_channels?select=channel_id&telegram_id=eq.${encodeURIComponent(uid)}&order=updated_at.desc&limit=1`
+    ).catch(() => []);
+    const lastId = remembered?.[0]?.channel_id;
+    if (lastId != null) {
+      const ch = await refreshChannel(lastId).catch(() => null);
+      if (ch) {
+        let admin = isOwner(ctx);
+        if (!admin) {
+          const adminChannels = await getAdminChannels(uid).catch(() => []);
+          admin = adminChannels.some(c => String(c.id) === String(ch.id));
+          if (!admin) {
+            const member = await bot.telegram.getChatMember(ch.channel_id, ctx.from.id).catch(() => null);
+            const joined = member && (["creator", "administrator", "member"].includes(member.status) || (member.status === "restricted" && member.is_member));
+            if (!joined) return null;
+          }
+        }
+        const restored = { action: "active_channel", channel: ch, admin };
+        sessions.set(uid, restored);
+        return restored;
+      }
+    }
+  } catch (e) {
+    console.error("Auto-restore channel failed:", e?.message || e);
+  }
+  return null;
+}
+
 bot.on("text", async ctx => {
   const text = ctx.message.text.trim();
 
@@ -2961,7 +3000,8 @@ bot.on("text", async ctx => {
         if(result?.code==='REGISTRATION_CLOSED'||result?.code==='PARTICIPANT_NOT_FOUND'||result?.code==='PAID_VOTES_OFF') { sessions.delete(uid); return ctx.reply(messages[result.code]); }
         return ctx.reply('❌ Paid votes add nahi ho paaye. Dobara try karein.');
       }
-      sessions.delete(uid);
+      if (session.channel) setSession(ctx, { action: "active_channel", channel: session.channel, admin: isOwner(ctx) });
+      else sessions.delete(uid);
       await updateContestPostCounts(contest.id);
       const total=Number(result.participant_votes||0);
       if(total>=Number(contest.target_votes)) {
@@ -3041,7 +3081,10 @@ bot.on("text", async ctx => {
       await sendContestParticipantPost(contest,participant);
       if (!contest.voting_open) await supabaseTable(`zyntra_contests?id=eq.${contest.id}&status=eq.registration_open`,{method:'PATCH',body:{status:'voting_open',voting_open:true}});
       await updateContestPostCounts(contest.id);
-      sessions.delete(uid); return ctx.reply('✅ Registration complete! Aapka voting post contest channel par publish ho gaya.');
+      const regChannel = await refreshChannel(contest.channel_id).catch(() => null);
+      if (regChannel) setSession(ctx, { action: "active_channel", channel: regChannel, admin: isOwner(ctx) });
+      else sessions.delete(uid);
+      return ctx.reply('✅ Registration complete! Aapka voting post contest channel par publish ho gaya.');
     }
 
     if(session.action==='scanner_account_name') {
@@ -3377,12 +3420,7 @@ bot.on("text", async ctx => {
   }
 
   const key = cleanButton(text);
-  // Resolve the selected channel from any valid admin workflow session too;
-  // the previous code only recognized action === active_channel and lost the
-  // context after the first multi-step admin button.
-  const active = session?.channel
-    ? { action: "active_channel", channel: session.channel, admin: Boolean(session.admin) }
-    : (session?.action === "active_channel" ? session : null);
+  const active = await resolveUserActiveChannel(ctx, uid, session);
 
   /* Owner Panel Back button fix */
   if (key === "Back to User Dashboard") {
@@ -3436,6 +3474,12 @@ bot.on("text", async ctx => {
     if (!active?.channel) return ctx.reply("Pehle channel select karein.");
     setSession(ctx,{action:"promo_redeem_code",channel:active.channel,admin:false});
     return ctx.reply(`🎟️ ${active.channel.channel_name} ka promo code bhejein. Ek user ek promo ko sirf ek baar redeem kar sakta hai. Cancel: /cancel`);
+  }
+  if (key === "Register Now") {
+    return registerActiveContestForChannel(ctx, active?.channel);
+  }
+  if (key === "My Profile") {
+    return showUserProfile(ctx, active?.channel);
   }
   if (key === "Add Votes") {
     return showPaidVoteParticipants(ctx, active?.channel);
@@ -3604,12 +3648,7 @@ bot.on("text", async ctx => {
       }
     }
 
-    if (key === "Register Now") {
-      return registerActiveContestForChannel(ctx, active?.channel);
-    }
 
-
-    if (key === "My Profile") return showUserProfile(ctx, active?.channel);
 
     if (
       Object.values(BUTTONS.user)
