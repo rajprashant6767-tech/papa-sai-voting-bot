@@ -359,9 +359,12 @@ const BUTTONS = {
   user: {
     register: "📝 Register Now",
     addVotes: "🗳️ Add Votes",
+    joinLiveBet: "🎯 Join Live Bet",
+    placeBet: "🎲 Place Bet",
     balance: "💰 Check Balance",
     profile: "👤 My Profile",
     addDeposit: "💳 Add Deposit",
+    withdraw: "💸 Withdraw",
     walletHistory: "📜 Wallet History",
     switchChannel: "🔄 Switch Channel",
     redeemPromo: "🎟️ Redeem Promo"
@@ -376,6 +379,7 @@ const BUTTONS = {
     announcement: "📣 Announcement",
     scanners: "🔍 Manage Scanners",
     contests: "🏆 Contest Manager",
+    createBetGames: "🎮 Create Bet Games",
     promos: "🎁 Promo Manager"
   }
 };
@@ -424,9 +428,10 @@ function userKeyboard() {
 
   return Markup.keyboard([
     [b.register, b.addVotes],
+    [b.joinLiveBet, b.placeBet],
     [b.balance, b.profile],
-    [b.addDeposit, b.walletHistory],
-    [b.redeemPromo],
+    [b.addDeposit, b.withdraw],
+    [b.walletHistory, b.redeemPromo],
     [b.switchChannel]
   ]).resize();
 }
@@ -437,9 +442,8 @@ function channelAdminKeyboard() {
   return Markup.keyboard([
     [b.channel, b.switchChannel],
     [b.users, b.reports],
-    [b.contests],
-    [b.promos],
-    [b.announcement]
+    [b.contests, b.createBetGames],
+    [b.promos, b.announcement]
   ]).resize();
 }
 
@@ -448,9 +452,10 @@ function channelUserDashboardKeyboard(isAdminUser = false, isOwnerUser = false) 
 
   const rows = [
     [b.register, b.addVotes],
+    [b.joinLiveBet, b.placeBet],
     [b.balance, b.profile],
-    [b.addDeposit, b.walletHistory],
-    [b.redeemPromo],
+    [b.addDeposit, b.withdraw],
+    [b.walletHistory, b.redeemPromo],
     [b.switchChannel]
   ];
 
@@ -1338,9 +1343,12 @@ async function processAssignment(ctx, session, text) {
 const PAUSABLE_BUTTONS = [
   "Register Now",
   "Add Votes",
+  "Join Live Bet",
+  "Place Bet",
   "Check Balance",
   "My Profile",
   "Add Deposit",
+  "Withdraw",
   "Wallet History",
   "Channel Dashboard",
   "User Management",
@@ -1596,6 +1604,72 @@ async function createDepositRequest(ctx, session, photo) {
   return ctx.reply("✅ Screenshot ke 3 checks pass hue: clear image, payment screenshot, aur unique Transaction ID/UTR. Request admin ko bhej di gayi hai. Bank/UPI record verify karke admin approve/reject karega; approval ke baad hi amount credit hoga.");
 }
 
+
+async function getUserDualBalances(telegramId, channelId) {
+  const rows = await supabaseTable(
+    `zyntra_wallet_ledger?select=amount,wallet_type&telegram_id=eq.${encodeURIComponent(telegramId)}&channel_id=eq.${Number(channelId)}`
+  );
+  let deposit = 0;
+  let winning = 0;
+  for (const r of rows || []) {
+    const amt = Number(r.amount || 0);
+    if (String(r.wallet_type || 'deposit').toLowerCase() === 'winning') {
+      winning += amt;
+    } else {
+      deposit += amt;
+    }
+  }
+  return {
+    deposit: Math.round(deposit * 100) / 100,
+    winning: Math.round(winning * 100) / 100,
+    total: Math.round((deposit + winning) * 100) / 100,
+    count: (rows || []).length
+  };
+}
+
+async function deductDualWalletForEntry(telegramId, channelId, amount, entryType, note) {
+  const bal = await getUserDualBalances(telegramId, channelId);
+  if (bal.total < amount) {
+    return { ok: false, balance: bal };
+  }
+  let useDep = 0;
+  let useWin = 0;
+  if (bal.deposit >= amount) {
+    useDep = amount;
+  } else {
+    useDep = bal.deposit;
+    useWin = Math.round((amount - bal.deposit) * 100) / 100;
+  }
+  if (useDep > 0) {
+    await supabaseTable('zyntra_wallet_ledger', {
+      method: 'POST',
+      body: [{
+        telegram_id: String(telegramId),
+        channel_id: Number(channelId),
+        entry_type: entryType,
+        amount: -useDep,
+        note: `${note} (🟡 Deposit)`,
+        wallet_type: 'deposit'
+      }]
+    });
+  }
+  if (useWin > 0) {
+    await supabaseTable('zyntra_wallet_ledger', {
+      method: 'POST',
+      body: [{
+        telegram_id: String(telegramId),
+        channel_id: Number(channelId),
+        entry_type: entryType,
+        amount: -useWin,
+        note: `${note} (🟢 Winning)`,
+        wallet_type: 'winning'
+      }]
+    });
+  }
+  const updated = await getUserDualBalances(telegramId, channelId);
+  return { ok: true, balance: updated };
+}
+
 async function showUserProfile(ctx, channel) {
   const telegramId = String(ctx.from.id);
   const rows = await supabaseTable(`zyntra_bot_users?select=*&telegram_id=eq.${encodeURIComponent(telegramId)}&limit=1`);
@@ -1603,16 +1677,18 @@ async function showUserProfile(ctx, channel) {
   const firstName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ");
   const displayName = user.display_name || firstName || "Telegram User";
   const username = user.username || ctx.from.username || null;
-  let balance = null;
-  let transactions = null;
+  let bal = null;
   if (channel?.id) {
-    const ledger = await supabaseTable(`zyntra_wallet_ledger?select=amount&telegram_id=eq.${encodeURIComponent(telegramId)}&channel_id=eq.${Number(channel.id)}`);
-    balance = (ledger || []).reduce((sum, row) => sum + Number(row.amount || 0), 0);
-    transactions = (ledger || []).length;
+    bal = await getUserDualBalances(telegramId, channel.id);
   }
   const status = user.is_blocked ? "Blocked" : "Active";
   const walletBlock = channel?.id
-    ? `\n\n💰 <b>WALLET SUMMARY</b>\nAvailable Balance: <b>₹${balance.toFixed(2)}</b>\nTotal Transactions: <b>${transactions}</b>\nChannel: ${contestHtml(channel.channel_name || "Selected channel")}`
+    ? `\n\n💰 <b>WALLET SUMMARY</b>\n` +
+      `🟡 Deposit Balance: <b>₹${bal.deposit.toFixed(2)}</b>\n` +
+      `🟢 Winning Balance: <b>₹${bal.winning.toFixed(2)}</b>\n` +
+      `💵 Total Usable: <b>₹${bal.total.toFixed(2)}</b>\n` +
+      `📊 Total Transactions: <b>${bal.count}</b>\n` +
+      `📢 Channel: ${contestHtml(channel.channel_name || "Selected channel")}`
     : "\n\n💰 Wallet summary dekhne ke liye pehle channel select karein.";
   return ctx.reply(`👤 <b>MY PROFILE</b>\n\n<b>Name:</b> ${contestHtml(displayName)}\n<b>Telegram ID:</b> <code>${telegramId}</code>\n<b>Username:</b> ${username ? `@${contestHtml(username)}` : "Not set"}\n<b>Account Status:</b> ${status}${walletBlock}`, { parse_mode:"HTML" });
 }
@@ -1632,56 +1708,73 @@ async function showPaidVoteParticipants(ctx, channel) {
 }
 async function showWalletBalance(ctx, channel) {
   if (!channel?.id) return ctx.reply("Pehle channel select karein.");
-  const rows = await supabaseTable(`zyntra_wallet_ledger?select=amount&telegram_id=eq.${ctx.from.id}&channel_id=eq.${channel.id}`);
-  const balance = rows.reduce((sum, r) => sum + Number(r.amount || 0), 0);
-  return ctx.reply(`💰 Available Balance: ₹${balance.toFixed(2)}`);
+  const bal = await getUserDualBalances(ctx.from.id, channel.id);
+  return ctx.reply(
+    `💰 <b>WALLET BALANCE</b>\n` +
+    `📢 <b>Channel:</b> ${contestHtml(channel.channel_name)}\n\n` +
+    `🟡 <b>Deposit Wallet:</b> ₹${bal.deposit.toFixed(2)}\n` +
+    `<i>(Used for Paid Votes & Joining Bets)</i>\n\n` +
+    `🟢 <b>Winning Wallet:</b> ₹${bal.winning.toFixed(2)}\n` +
+    `<i>(Withdrawable & Usable for Bets/Votes)</i>\n\n` +
+    `━━━━━━━━━━━━━━━━━━\n` +
+    `💵 <b>Total Balance:</b> ₹${bal.total.toFixed(2)}`,
+    { parse_mode: 'HTML' }
+  );
 }
 async function showWalletHistory(ctx, channel) {
   if (!channel?.id) return ctx.reply("Pehle channel select karein.");
-  const rows = await supabaseTable(`zyntra_wallet_ledger?select=created_at,entry_type,amount,note&telegram_id=eq.${ctx.from.id}&channel_id=eq.${channel.id}&order=created_at.desc&limit=40`);
+  const rows = await supabaseTable(`zyntra_wallet_ledger?select=created_at,entry_type,amount,note,wallet_type&telegram_id=eq.${ctx.from.id}&channel_id=eq.${channel.id}&order=created_at.desc&limit=50`);
   if (!rows.length) return ctx.reply('📜 Wallet History abhi empty hai.');
 
   const deposits = [];
-  const paidVotes = [];
+  const winnings = [];
+  const deductions = [];
 
   for (const r of rows) {
     const type = String(r.entry_type || '').toLowerCase();
+    const wType = String(r.wallet_type || 'deposit').toLowerCase();
     const amt = Number(r.amount || 0);
-    if (type.includes('vote') || type.includes('paid') || amt < 0) {
-      paidVotes.push(r);
+    if (amt < 0 || type.includes('vote') || type.includes('bet_entry') || type.includes('withdraw')) {
+      deductions.push(r);
+    } else if (wType === 'winning' || type.includes('win')) {
+      winnings.push(r);
     } else {
       deposits.push(r);
     }
   }
 
-  const formatEntry = (r, i, isVote) => {
+  const formatEntry = (r, i, badge) => {
     const amt = Number(r.amount || 0);
-    const icon = isVote ? '🗳️' : '💳';
     const sign = amt >= 0 ? '➕' : '➖';
     const dateStr = formatDate(r.created_at);
     const noteLine = r.note ? `   📝 ${contestHtml(r.note)}\n` : '';
-    return `${i + 1}. ${icon} ${sign} <b>₹${Math.abs(amt).toFixed(2)}</b>\n${noteLine}   🕒 <i>${dateStr}</i>`;
+    return `${i + 1}. ${badge} ${sign} <b>₹${Math.abs(amt).toFixed(2)}</b>\n${noteLine}   🕒 <i>${dateStr}</i>`;
   };
 
   const depositSection = deposits.length
-    ? deposits.slice(0, 15).map((r, i) => formatEntry(r, i, false)).join('\n\n')
-    : '   <i>Koi deposit/reward record nahi hai.</i>';
+    ? deposits.slice(0, 12).map((r, i) => formatEntry(r, i, '🟡')).join('\n\n')
+    : '   <i>Koi deposit/promo record nahi hai.</i>';
 
-  const voteSection = paidVotes.length
-    ? paidVotes.slice(0, 15).map((r, i) => formatEntry(r, i, true)).join('\n\n')
-    : '   <i>Koi paid vote record nahi hai.</i>';
+  const winSection = winnings.length
+    ? winnings.slice(0, 12).map((r, i) => formatEntry(r, i, '🟢')).join('\n\n')
+    : '   <i>Koi bet winning record nahi hai.</i>';
+
+  const spentSection = deductions.length
+    ? deductions.slice(0, 12).map((r, i) => formatEntry(r, i, '💸')).join('\n\n')
+    : '   <i>Koi paid vote / bet / withdraw record nahi hai.</i>';
 
   const message =
     `📜 <b>WALLET HISTORY</b>\n` +
     `📢 <b>Channel:</b> ${contestHtml(channel.channel_name)}\n\n` +
     `━━━━━━━━━━━━━━━━━━\n` +
-    `💳 <b>DEPOSIT & REWARDS</b> (${deposits.length})\n` +
-    `━━━━━━━━━━━━━━━━━━\n` +
+    `🟡 <b>DEPOSIT & PROMO CREDITS</b> (${deposits.length})\n` +
     `${depositSection}\n\n` +
     `━━━━━━━━━━━━━━━━━━\n` +
-    `🗳️ <b>PAID VOTES</b> (${paidVotes.length})\n` +
+    `🟢 <b>BET WINNINGS</b> (${winnings.length})\n` +
+    `${winSection}\n\n` +
     `━━━━━━━━━━━━━━━━━━\n` +
-    `${voteSection}`;
+    `🗳️ <b>PAID VOTES, BETS & WITHDRAWALS</b> (${deductions.length})\n` +
+    `${spentSection}`;
 
   return ctx.reply(message, { parse_mode: 'HTML' });
 }
@@ -2430,11 +2523,10 @@ bot.action(/^paid_vote_participant:(\d+):(\d+)$/, async ctx => {
     const person=await supabaseTable(`zyntra_contest_participants?select=id,participant_name&contest_id=eq.${contestId}&id=eq.${participantId}&is_active=eq.true&limit=1`);
     if(!person?.length) return ctx.answerCbQuery('Participant available nahi hai.',{show_alert:true});
     const channel=await refreshChannel(contest.channel_id);
-    const ledger=await supabaseTable(`zyntra_wallet_ledger?select=amount&telegram_id=eq.${ctx.from.id}&channel_id=eq.${contest.channel_id}`);
-    const balance=(ledger||[]).reduce((sum,row)=>sum+Number(row.amount||0),0);
-    setSession(ctx,{action:'paid_vote_amount',contest_id:contestId,participant_id:participantId,channel,admin:false});
+    const bal = await getUserDualBalances(ctx.from.id, contest.channel_id);
+    setSession(ctx,{action:'paid_vote_amount',contest_id:contestId,participant_id:participantId,channel,admin:isOwner(ctx)});
     await ctx.answerCbQuery();
-    return ctx.reply(`Selected: ${person[0].participant_name}\nRate: ₹1 = ${formatContestVotes(contest.paid_vote_rate)} vote(s)\nWallet: ₹${balance.toFixed(2)}\n\nKitna amount use karna hai? Amount ₹ mein bhejein (maximum ₹${balance.toFixed(2)}):`);
+    return ctx.reply(`Selected: ${person[0].participant_name}\nRate: ₹1 = ${formatContestVotes(contest.paid_vote_rate)} vote(s)\n🟡 Deposit: ₹${bal.deposit.toFixed(2)} | 🟢 Winning: ₹${bal.winning.toFixed(2)}\n💵 Total Usable: ₹${bal.total.toFixed(2)}\n\nKitna amount use karna hai? Amount ₹ mein bhejein (maximum ₹${bal.total.toFixed(2)}):`);
   } catch(e) { console.error('Paid vote participant:',e?.message||e); return ctx.answerCbQuery('Request process nahi ho saki.',{show_alert:true}); }
 });
 
@@ -2505,8 +2597,7 @@ async function startPaidVoteDirect(ctx, contestId, participantId) {
     if (channel) {
       await rememberUserChannel(ctx, channel).catch(() => {});
     }
-    const ledger = await supabaseTable(`zyntra_wallet_ledger?select=amount&telegram_id=eq.${ctx.from.id}&channel_id=eq.${contest.channel_id}`);
-    const balance = (ledger || []).reduce((sum, row) => sum + Number(row.amount || 0), 0);
+    const bal = await getUserDualBalances(ctx.from.id, contest.channel_id);
     setSession(ctx, {
       action: 'paid_vote_amount',
       contest_id: Number(contestId),
@@ -2518,8 +2609,9 @@ async function startPaidVoteDirect(ctx, contestId, participantId) {
       `🗳️ <b>PAID ADD VOTES</b>\n\n` +
       `👤 <b>Participant:</b> ${contestHtml(person[0].participant_name)}\n` +
       `💸 <b>Rate:</b> ₹1 = ${formatContestVotes(contest.paid_vote_rate)} vote(s)\n` +
-      `💰 <b>Wallet Balance:</b> ₹${balance.toFixed(2)}\n\n` +
-      `Kitna amount use karna hai? Amount ₹ mein bhejein (maximum ₹${balance.toFixed(2)}):`,
+      `🟡 <b>Deposit:</b> ₹${bal.deposit.toFixed(2)}  |  🟢 <b>Winning:</b> ₹${bal.winning.toFixed(2)}\n` +
+      `💵 <b>Total Usable:</b> ₹${bal.total.toFixed(2)}\n\n` +
+      `Kitna amount use karna hai? Amount ₹ mein bhejein (maximum ₹${bal.total.toFixed(2)}):`,
       { parse_mode: 'HTML' }
     );
   } catch (e) {
@@ -2528,12 +2620,623 @@ async function startPaidVoteDirect(ctx, contestId, participantId) {
   }
 }
 
+
+// ---------------- LIVE BET GAMES (ARROW 1v1 & LUDO 6-PLAYER) + WITHDRAWAL ----------------
+const ARROW_SLOTS = [
+  { number: 1, icon: '🔴', name: 'RED' },
+  { number: 2, icon: '⚪', name: 'WHITE' }
+];
+
+const LUDO_SLOTS = [
+  { number: 1, icon: '🔴', name: 'RED' },
+  { number: 2, icon: '🟢', name: 'GREEN' },
+  { number: 3, icon: '🟡', name: 'YELLOW' },
+  { number: 4, icon: '🔵', name: 'BLUE' },
+  { number: 5, icon: '🟣', name: 'PURPLE' },
+  { number: 6, icon: '🟠', name: 'ORANGE' }
+];
+
+function getBetSlotsConfig(gameType) {
+  return gameType === 'ludo' ? LUDO_SLOTS : ARROW_SLOTS;
+}
+
+function userDisplayTag(userObj) {
+  if (userObj?.username) return `@${String(userObj.username).replace(/^@/, '')}`;
+  return userObj?.display_name || `User ${String(userObj?.telegram_id || '').slice(-4)}`;
+}
+
+async function getBetGame(gameId) {
+  const rows = await supabaseTable(`zyntra_bet_games?select=*&id=eq.${Number(gameId)}&limit=1`);
+  return rows?.[0] || null;
+}
+
+async function getBetGamePlayers(gameId) {
+  return await supabaseTable(`zyntra_bet_players?select=*&game_id=eq.${Number(gameId)}&order=slot_number.asc`) || [];
+}
+
+function formatBetOpenPostText(game, players) {
+  const slots = getBetSlotsConfig(game.game_type);
+  const isArrow = game.game_type === 'arrow';
+  const title = isArrow
+    ? `🎯 <b>LIVE 1v1 BATTLE: RED vs WHITE</b>
+🔴⚪ 🎯`
+    : `🎲 <b>LIVE 6-PLAYER LUDO BATTLE</b>
+🔴🟢🟡🔵🟣🟠 🎲`;
+
+  const slotLines = slots.map(s => {
+    const taken = players.find(p => Number(p.slot_number) === s.number);
+    if (taken) {
+      return `${s.icon} <b>${s.name}:</b> ${contestHtml(userDisplayTag(taken))} 🔒`;
+    }
+    return `${s.icon} <b>${s.name}:</b> Waiting...`;
+  }).join('
+');
+
+  const remaining = slots.length - players.length;
+  const remText = remaining === 1
+    ? `📌 <i>Ek player bacha hai, turant join karein!</i>`
+    : `📌 <i>${remaining} players bache hain, turant join karein!</i>`;
+
+  return (
+    `${title}
+` +
+    `━━━━━━━━━━━━━━━━━━
+` +
+    `💵 <b>Entry Fee:</b> ₹${Number(game.entry_fee).toFixed(2)}
+` +
+    `🏆 <b>Winner Prize:</b> ₹${Number(game.winner_prize).toFixed(2)}
+
+` +
+    `${slotLines}
+
+` +
+    `${remText}
+` +
+    `━━━━━━━━━━━━━━━━━━
+` +
+    `👑 <b>Regards: Bot Management</b>`
+  );
+}
+
+function betOpenPostMarkup(game) {
+  const btnText = game.game_type === 'arrow'
+    ? '🎯 JOIN 1v1 MATCH NOW 🔴⚪'
+    : '🎲 JOIN LUDO 6 PLAYERS BET 🎲';
+  return Markup.inlineKeyboard([
+    [Markup.button.url(btnText, contestBotLink(`bet_${game.id}`))]
+  ]);
+}
+
+async function publishBetGamePost(game) {
+  const channel = await refreshChannel(game.channel_id);
+  if (!channel) throw new Error('BET_CHANNEL_NOT_FOUND');
+  const players = await getBetGamePlayers(game.id);
+  const text = formatBetOpenPostText(game, players);
+  const msg = await bot.telegram.sendMessage(channel.channel_id, text, {
+    parse_mode: 'HTML',
+    ...betOpenPostMarkup(game)
+  });
+  await supabaseTable(`zyntra_bet_games?id=eq.${Number(game.id)}`, {
+    method: 'PATCH',
+    body: {
+      telegram_chat_id: String(msg.chat.id),
+      telegram_message_id: msg.message_id
+    }
+  });
+  return msg;
+}
+
+async function executeLockedBetGame(game, players) {
+  const channel = await refreshChannel(game.channel_id);
+  if (!channel) return;
+  const slots = getBetSlotsConfig(game.game_type);
+  const isArrow = game.game_type === 'arrow';
+
+  const playerLines = slots.map(s => {
+    const p = players.find(x => Number(x.slot_number) === s.number);
+    return `${s.icon} <b>${s.name}:</b> ${contestHtml(userDisplayTag(p))}`;
+  }).join('
+');
+
+  const lockedTitle = isArrow
+    ? `🚨 <b>1v1 MATCH FULL & LOCKED!</b> 🚨`
+    : `🚨 <b>6-PLAYER LUDO MATCH FULL & LOCKED!</b> 🚨`;
+  const rollNotice = isArrow
+    ? `⏳ <b>DART 🎯 ROLLING IN EXACT 5 SECONDS!</b>`
+    : `⏳ <b>DICE 🎲 ROLLING IN EXACT 5 SECONDS!</b>`;
+
+  const lockedText =
+    `${lockedTitle}
+` +
+    `━━━━━━━━━━━━━━━━━━
+` +
+    `${playerLines}
+
+` +
+    `${rollNotice}
+` +
+    `━━━━━━━━━━━━━━━━━━`;
+
+  if (game.telegram_chat_id && game.telegram_message_id) {
+    await bot.telegram.editMessageText(
+      game.telegram_chat_id,
+      Number(game.telegram_message_id),
+      undefined,
+      lockedText,
+      { parse_mode: 'HTML' }
+    ).catch(() => {});
+  } else {
+    await bot.telegram.sendMessage(channel.channel_id, lockedText, { parse_mode: 'HTML' }).catch(() => {});
+  }
+
+  await new Promise(resolve => setTimeout(resolve, 5000));
+
+  // Send native Telegram animated Dart (🎯) or Dice (🎲) emoji
+  const emojiChar = isArrow ? '🎯' : '🎲';
+  const diceMsg = await bot.telegram.sendDice(channel.channel_id, { emoji: emojiChar });
+  const diceValue = Number(diceMsg?.dice?.value || 1);
+
+  // Wait 3.5 seconds for Telegram emoji animation to finish before declaring result
+  await new Promise(resolve => setTimeout(resolve, 3500));
+
+  let winningSlotNumber;
+  if (isArrow) {
+    // Dart value 1-6: Odd (1,3,5) -> Slot 1 (RED), Even (2,4,6) -> Slot 2 (WHITE)
+    winningSlotNumber = (diceValue % 2 === 1) ? 1 : 2;
+  } else {
+    // Ludo 6-player: Dice 1..6 directly maps to Slot 1..6
+    winningSlotNumber = Math.min(6, Math.max(1, diceValue));
+  }
+
+  const winningSlot = slots.find(s => s.number === winningSlotNumber) || slots[0];
+  const winnerPlayer = players.find(p => Number(p.slot_number) === winningSlotNumber) || players[0];
+  const prizeAmount = Number(game.winner_prize || 0);
+  const completedAt = new Date().toISOString();
+
+  await supabaseTable(`zyntra_bet_games?id=eq.${Number(game.id)}`, {
+    method: 'PATCH',
+    body: {
+      status: 'completed',
+      winner_telegram_id: String(winnerPlayer.telegram_id),
+      winner_name: userDisplayTag(winnerPlayer),
+      dice_value: diceValue,
+      completed_at: completedAt
+    }
+  });
+
+  // Credit prize to winner's 🟢 Winning Wallet
+  await supabaseTable('zyntra_wallet_ledger', {
+    method: 'POST',
+    body: [{
+      telegram_id: String(winnerPlayer.telegram_id),
+      channel_id: Number(game.channel_id),
+      entry_type: 'bet_win',
+      amount: prizeAmount,
+      note: `${isArrow ? 'Arrow 1v1' : 'Ludo 6P'} Bet #${game.id} Win`,
+      wallet_type: 'winning'
+    }]
+  });
+
+  const otherPlayers = players
+    .filter(p => String(p.telegram_id) !== String(winnerPlayer.telegram_id))
+    .map(p => contestHtml(userDisplayTag(p)))
+    .join(', ');
+
+  const resultHeader = isArrow
+    ? `🎯 <b>TARGET RESULT DECLARED!</b>
+(Score: ${diceValue}) 🎯`
+    : `🎲 <b>DICE RESULT DECLARED!</b>
+(Dice Number: ${diceValue}) 🎲`;
+
+  const resultText =
+    `${resultHeader}
+` +
+    `━━━━━━━━━━━━━━━━━━
+` +
+    `🌟 <b>WINNING SIDE:</b> ${winningSlot.icon} <b>${winningSlot.name}</b>
+
+` +
+    `👑 <b>WINNER:</b> ${contestHtml(userDisplayTag(winnerPlayer))} (<code>${winnerPlayer.telegram_id}</code>)
+` +
+    `💰 <b>Prize Won:</b> ₹${prizeAmount.toFixed(2)}
+` +
+    `💔 <b>Runner Up:</b> ${otherPlayers || '—'}
+` +
+    `━━━━━━━━━━━━━━━━━━
+
+` +
+    `💰 <b>Winner ke 🟢 Winning Wallet me ₹${prizeAmount.toFixed(2)} successfully transfer ho chuka hai!</b>
+` +
+    `👑 <b>Regards: Bot Management</b>`;
+
+  await bot.telegram.sendMessage(channel.channel_id, resultText, { parse_mode: 'HTML' });
+  await bot.telegram.sendMessage(
+    winnerPlayer.telegram_id,
+    `🎉 <b>CONGRATULATIONS!</b>
+
+Aapne <b>${isArrow ? 'Arrow 1v1' : 'Ludo 6-Player'} Bet #${game.id}</b> jeet liya hai!
+💰 <b>₹${prizeAmount.toFixed(2)}</b> aapke 🟢 <b>Winning Wallet</b> mein credit kar diya gaya hai.`,
+    { parse_mode: 'HTML' }
+  ).catch(() => {});
+}
+
+async function joinBetGameById(ctx, gameId) {
+  try {
+    const game = await getBetGame(gameId);
+    if (!game || game.status !== 'open') {
+      return ctx.reply('🔴 Ye bet match full ho chuka hai ya ab available nahi hai.');
+    }
+
+    const channel = await refreshChannel(game.channel_id);
+    if (!channel) return ctx.reply('❌ Channel nahi mila.');
+
+    // Verify channel membership
+    try {
+      const m = await bot.telegram.getChatMember(channel.channel_id, ctx.from.id);
+      const ok = ['creator', 'administrator', 'member'].includes(m.status) || (m.status === 'restricted' && m.is_member);
+      if (!ok) {
+        return ctx.reply(`❌ Bet join karne ke liye pehle ${channel.channel_name} join karein.`, channelJoinKeyboard([channel]));
+      }
+    } catch {
+      return ctx.reply(`❌ Bet join karne ke liye pehle ${channel.channel_name} join karein.`, channelJoinKeyboard([channel]));
+    }
+
+    await rememberUserChannel(ctx, channel).catch(() => {});
+    setSession(ctx, { action: 'active_channel', channel, admin: isOwner(ctx) });
+
+    const players = await getBetGamePlayers(game.id);
+    const uid = String(ctx.from.id);
+
+    if (players.some(p => String(p.telegram_id) === uid)) {
+      return ctx.reply('⚠️ Aap is bet match mein pehle hi join kar chuke hain!');
+    }
+
+    const slots = getBetSlotsConfig(game.game_type);
+    if (players.length >= slots.length) {
+      return ctx.reply('🔴 Ye bet match abhi full ho gaya hai.');
+    }
+
+    const takenNumbers = new Set(players.map(p => Number(p.slot_number)));
+    const nextSlot = slots.find(s => !takenNumbers.has(s.number));
+    if (!nextSlot) {
+      return ctx.reply('🔴 Koi slot available nahi hai.');
+    }
+
+    const fee = Number(game.entry_fee);
+    const deduction = await deductDualWalletForEntry(
+      uid,
+      channel.id,
+      fee,
+      'bet_entry',
+      `${game.game_type === 'arrow' ? 'Arrow 1v1' : 'Ludo 6P'} Bet #${game.id} Entry`
+    );
+
+    if (!deduction.ok) {
+      return ctx.reply(
+        `❌ <b>Wallet Balance Kam Hai!</b>
+
+` +
+        `Entry Fee: <b>₹${fee.toFixed(2)}</b>
+` +
+        `🟡 Deposit: ₹${deduction.balance.deposit.toFixed(2)}
+` +
+        `🟢 Winning: ₹${deduction.balance.winning.toFixed(2)}
+` +
+        `💵 Total: ₹${deduction.balance.total.toFixed(2)}
+
+` +
+        `Pehle <b>💳 Add Deposit</b> se balance add karein.`,
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const displayName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'Player';
+    const username = ctx.from.username ? `@${ctx.from.username}` : null;
+
+    await supabaseTable('zyntra_bet_players', {
+      method: 'POST',
+      body: [{
+        game_id: Number(game.id),
+        slot_number: nextSlot.number,
+        slot_label: `${nextSlot.icon} ${nextSlot.name}`,
+        telegram_id: uid,
+        username,
+        display_name: displayName
+      }]
+    });
+
+    const updatedPlayers = await getBetGamePlayers(game.id);
+    await ctx.reply(
+      `✅ <b>Bet Joined Successfully!</b>
+
+` +
+      `🎮 <b>Game:</b> ${game.game_type === 'arrow' ? '🎯 Arrow 1v1' : '🎲 Ludo 6-Player'}
+` +
+      `🏷️ <b>Your Side:</b> ${nextSlot.icon} ${nextSlot.name}
+` +
+      `💸 <b>Entry Deducted:</b> ₹${fee.toFixed(2)}
+` +
+      `💵 <b>Remaining Balance:</b> ₹${deduction.balance.total.toFixed(2)}`,
+      { parse_mode: 'HTML' }
+    );
+
+    if (updatedPlayers.length >= slots.length) {
+      await supabaseTable(`zyntra_bet_games?id=eq.${Number(game.id)}&status=eq.open`, {
+        method: 'PATCH',
+        body: { status: 'locked' }
+      });
+      // Run full match lock + 5s countdown + native emoji roll asynchronously
+      void executeLockedBetGame(game, updatedPlayers).catch(err => console.error('Execute bet game error:', err));
+    } else if (game.telegram_chat_id && game.telegram_message_id) {
+      const updatedText = formatBetOpenPostText(game, updatedPlayers);
+      await bot.telegram.editMessageText(
+        game.telegram_chat_id,
+        Number(game.telegram_message_id),
+        undefined,
+        updatedText,
+        { parse_mode: 'HTML', ...betOpenPostMarkup(game) }
+      ).catch(() => {});
+    }
+  } catch (e) {
+    console.error('Join bet game error:', e?.message || e);
+    return ctx.reply('❌ Bet join karne mein dikkat aayi. Dobara try karein.');
+  }
+}
+
+async function showLiveBetsMenu(ctx, channel) {
+  if (!channel?.id) return ctx.reply('Pehle channel select karein.');
+  const openGames = await supabaseTable(
+    `zyntra_bet_games?select=*&channel_id=eq.${Number(channel.id)}&status=eq.open&order=created_at.desc&limit=15`
+  );
+  if (!openGames?.length) {
+    return ctx.reply(
+      `🎯 <b>LIVE BET GAMES</b>
+
+📢 Channel: ${contestHtml(channel.channel_name)}
+
+Abhi koi open live bet nahi chal rahi hai. Aap khud <b>🎲 Place Bet</b> se apni live bet laga sakte hain!`,
+      { parse_mode: 'HTML' }
+    );
+  }
+  const buttons = [];
+  for (const g of openGames) {
+    const players = await getBetGamePlayers(g.id);
+    const label = g.game_type === 'arrow'
+      ? `🎯 Arrow 1v1 · Fee ₹${Number(g.entry_fee)} · Win ₹${Number(g.winner_prize)} (${players.length}/2)`
+      : `🎲 Ludo 6P · Fee ₹${Number(g.entry_fee)} · Win ₹${Number(g.winner_prize)} (${players.length}/6)`;
+    buttons.push([Markup.button.callback(label, `bet_join_cb:${g.id}`)]);
+  }
+  return ctx.reply(
+    `🎯 <b>JOIN LIVE BET</b>
+
+📢 Channel: ${contestHtml(channel.channel_name)}
+Neeche open matches mein se kisi ko bhi join karein:`,
+    { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) }
+  );
+}
+
+async function startCreateBetWizard(ctx, channel, isUserPlaced = false) {
+  if (!channel?.id) return ctx.reply('Pehle channel select karein.');
+  if (!isUserPlaced && !(await isChannelPaymentAdmin(ctx.from.id, channel.id))) {
+    return ctx.reply('❌ Permission nahi hai.');
+  }
+  setSession(ctx, {
+    action: 'bet_select_game',
+    channel,
+    admin: !isUserPlaced,
+    isUserPlaced
+  });
+  return ctx.reply(
+    `${isUserPlaced ? '🎲 <b>PLACE YOUR BET</b>' : '🎮 <b>CREATE BET GAMES</b>'}
+
+` +
+    `📢 Channel: ${contestHtml(channel.channel_name)}
+
+` +
+    `Kaunsa game create karna hai? Select karein:`,
+    {
+      parse_mode: 'HTML',
+      ...Markup.inlineKeyboard([
+        [Markup.button.callback('🎯 Arrow Bet (2 Players · 1v1)', 'bet_game_type:arrow')],
+        [Markup.button.callback('🎲 Ludo Bet (6 Players)', 'bet_game_type:ludo')]
+      ])
+    }
+  );
+}
+
+async function startWithdrawFlow(ctx, channel) {
+  if (!channel?.id) return ctx.reply('Pehle channel select karein.');
+  const bal = await getUserDualBalances(ctx.from.id, channel.id);
+  if (bal.winning < 20) {
+    return ctx.reply(
+      `❌ <b>Withdrawal Available Nahi Hai</b>
+
+` +
+      `🟢 <b>Winning Balance:</b> ₹${bal.winning.toFixed(2)}
+` +
+      `🟡 <b>Deposit Balance:</b> ₹${bal.deposit.toFixed(2)} <i>(Non-withdrawable)</i>
+
+` +
+      `⚠️ Withdraw sirf 🟢 <b>Winning Wallet</b> se hota hai aur minimum withdrawal <b>₹20.00</b> hai.`,
+      { parse_mode: 'HTML' }
+    );
+  }
+  setSession(ctx, {
+    action: 'withdraw_method',
+    channel,
+    admin: isOwner(ctx)
+  });
+  return ctx.reply(
+    `💸 <b>WITHDRAW WINNINGS</b>
+
+` +
+    `🟢 <b>Withdrawable Balance:</b> ₹${bal.winning.toFixed(2)}
+` +
+    `📌 <i>Minimum Withdrawal: ₹20.00</i>
+
+` +
+    `Payout method select karein:`,
+    {
+      parse_mode: 'HTML',
+      ...Markup.inlineKeyboard([
+        [Markup.button.callback('🏦 UPI Transfer', 'wd_method:upi')],
+        [Markup.button.callback('🛒 Amazon Gift Card', 'wd_method:amazon')],
+        [Markup.button.callback('▶️ Play Store Gift Card', 'wd_method:playstore')]
+      ])
+    }
+  );
+}
+
+bot.action(/^bet_game_type:(arrow|ludo)$/, async ctx => {
+  const s = getSession(ctx);
+  if (!s || s.action !== 'bet_select_game' || !s.channel) {
+    return ctx.answerCbQuery('Session expire ho gaya. Dobara button dabayein.', { show_alert: true });
+  }
+  const gameType = ctx.match[1];
+  const maxPlayers = gameType === 'arrow' ? 2 : 6;
+  setSession(ctx, {
+    ...s,
+    action: 'bet_entry_fee',
+    gameType,
+    maxPlayers
+  });
+  await ctx.answerCbQuery();
+  if (s.isUserPlaced) {
+    const bal = await getUserDualBalances(ctx.from.id, s.channel.id);
+    return ctx.reply(
+      `🎮 Game: <b>${gameType === 'arrow' ? '🎯 Arrow Bet (2 Players)' : '🎲 Ludo Bet (6 Players)'}</b>
+` +
+      `💵 Your Total Wallet: <b>₹${bal.total.toFixed(2)}</b> (🟡 ₹${bal.deposit.toFixed(2)} + 🟢 ₹${bal.winning.toFixed(2)})
+
+` +
+      `Har player ke liye Entry Fee (₹) kitni rakhni hai? Amount bhejein (aapke wallet se bhi itna hi katega):`,
+      { parse_mode: 'HTML' }
+    );
+  }
+  return ctx.reply(
+    `🎮 Game: <b>${gameType === 'arrow' ? '🎯 Arrow Bet (2 Players)' : '🎲 Ludo Bet (6 Players)'}</b>
+
+` +
+    `Permanent Per-Player Entry Fee (₹) bhejein (example: 10 ya 20):`,
+    { parse_mode: 'HTML' }
+  );
+});
+
+bot.action(/^bet_join_cb:(\d+)$/, async ctx => {
+  await ctx.answerCbQuery('Joining bet...');
+  return joinBetGameById(ctx, Number(ctx.match[1]));
+});
+
+bot.action(/^wd_method:(upi|amazon|playstore)$/, async ctx => {
+  const s = getSession(ctx);
+  if (!s || s.action !== 'withdraw_method' || !s.channel) {
+    return ctx.answerCbQuery('Session expire ho gaya. Withdraw button dobara dabayein.', { show_alert: true });
+  }
+  const method = ctx.match[1];
+  const labels = {
+    upi: '🏦 UPI Transfer',
+    amazon: '🛒 Amazon Gift Card',
+    playstore: '▶️ Google Play Store Gift Card'
+  };
+  const prompts = {
+    upi: 'Apni <b>UPI ID</b> bhejein (example: name@oksbi):',
+    amazon: 'Apni <b>Email ID ya Mobile Number</b> bhejein jis par Amazon Gift Card code bheja jayega:',
+    playstore: 'Apni <b>Email ID ya Mobile Number</b> bhejein jis par Play Store Redeem Code bheja jayega:'
+  };
+  setSession(ctx, {
+    ...s,
+    action: 'withdraw_details',
+    method,
+    methodLabel: labels[method]
+  });
+  await ctx.answerCbQuery();
+  return ctx.reply(`Selected: <b>${labels[method]}</b>
+
+${prompts[method]}
+Cancel: /cancel`, { parse_mode: 'HTML' });
+});
+
+bot.action(/^wd_approve:(\d+)$/, async ctx => {
+  try {
+    const rows = await supabaseTable(`zyntra_withdraw_requests?select=*&id=eq.${Number(ctx.match[1])}&limit=1`);
+    const r = rows?.[0];
+    if (!r) return ctx.answerCbQuery('Request nahi mili.', { show_alert: true });
+    if (!(await isChannelPaymentAdmin(ctx.from.id, r.channel_id))) {
+      return ctx.answerCbQuery('Permission nahi hai.', { show_alert: true });
+    }
+    if (r.status !== 'pending') {
+      await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
+      return ctx.answerCbQuery(`Already ${r.status.toUpperCase()}`, { show_alert: true });
+    }
+    await supabaseTable(`zyntra_withdraw_requests?id=eq.${r.id}`, {
+      method: 'PATCH',
+      body: {
+        status: 'approved',
+        reviewed_by: String(ctx.from.id),
+        reviewed_at: new Date().toISOString()
+      }
+    });
+    await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
+    await ctx.answerCbQuery('Withdrawal Approved!');
+    await bot.telegram.sendMessage(
+      r.telegram_id,
+      `✅ <b>WITHDRAWAL APPROVED!</b>
+
+` +
+      `🆔 Request #${r.id}
+` +
+      `💰 Amount: <b>₹${Number(r.amount).toFixed(2)}</b>
+` +
+      `💳 Method: ${r.method.toUpperCase()}
+` +
+      `📩 Details: <code>${contestHtml(r.payout_details)}</code>
+
+` +
+      `Aapka payout process kar diya gaya hai!`,
+      { parse_mode: 'HTML' }
+    ).catch(() => {});
+    return ctx.reply(`✅ Withdraw Request #${r.id} APPROVED.`);
+  } catch (e) {
+    console.error('Withdraw approve:', e);
+    return ctx.answerCbQuery('Error occurred.', { show_alert: true });
+  }
+});
+
+bot.action(/^wd_reject:(\d+)$/, async ctx => {
+  try {
+    const rows = await supabaseTable(`zyntra_withdraw_requests?select=*&id=eq.${Number(ctx.match[1])}&limit=1`);
+    const r = rows?.[0];
+    if (!r) return ctx.answerCbQuery('Request nahi mili.', { show_alert: true });
+    if (!(await isChannelPaymentAdmin(ctx.from.id, r.channel_id))) {
+      return ctx.answerCbQuery('Permission nahi hai.', { show_alert: true });
+    }
+    if (r.status !== 'pending') {
+      await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
+      return ctx.answerCbQuery(`Already ${r.status.toUpperCase()}`, { show_alert: true });
+    }
+    setSession(ctx, {
+      action: 'withdraw_reject_reason',
+      request: r,
+      review_chat_id: ctx.chat.id,
+      review_message_id: ctx.callbackQuery.message.message_id
+    });
+    await ctx.answerCbQuery();
+    return ctx.reply(`Withdraw Request #${r.id} reject karne ka reason bhejein (amount user ke 🟢 Winning Wallet mein refund ho jayega):`);
+  } catch (e) {
+    console.error('Withdraw reject:', e);
+    return ctx.answerCbQuery('Error occurred.', { show_alert: true });
+  }
+});
+// ---------------- END LIVE BET GAMES + WITHDRAWAL ----------------
+
 bot.start(async ctx => {
   const payload = String(ctx.startPayload || '');
   const mContest = payload.match(/^contest_(\d+)$/);
   if (mContest) return registerContestStart(ctx, Number(mContest[1]));
   const mPaid = payload.match(/^paid_(\d+)_(\d+)$/);
   if (mPaid) return startPaidVoteDirect(ctx, Number(mPaid[1]), Number(mPaid[2]));
+  const mBet = payload.match(/^bet_(\d+)$/);
+  if (mBet) return joinBetGameById(ctx, Number(mBet[1]));
   return showMainMenu(ctx);
 });
 bot.command("menu", showMainMenu);
@@ -3017,13 +3720,272 @@ bot.on("text", async ctx => {
     const userPromoSession = session.action === "promo_redeem_code";
     const userContestSession = session.action === 'contest_register_name';
     const userPaidVoteSession = session.action === 'paid_vote_amount';
-    const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason"].includes(session.action) &&
+    const userBetSession = Boolean(session.isUserPlaced) && ["bet_select_game", "bet_entry_fee", "bet_winner_prize"].includes(session.action);
+    const userWithdrawSession = ["withdraw_method", "withdraw_details", "withdraw_amount"].includes(session.action);
+    const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason", "withdraw_reject_reason"].includes(session.action) &&
       await isChannelPaymentAdmin(uid, session.request?.channel_id).catch(() => false);
 
-    if (!isOwner(ctx) && !adminSession && !userDepositSession && !userPromoSession && !userContestSession && !userPaidVoteSession && !authorizedDepositReview &&
+    if (!isOwner(ctx) && !adminSession && !userDepositSession && !userPromoSession && !userContestSession && !userPaidVoteSession && !userBetSession && !userWithdrawSession && !authorizedDepositReview &&
       session.action !== "active_channel" && session.action !== "user_channel_pick" && session.action !== "announcement_comment") {
       sessions.delete(uid);
       return ctx.reply("❌ Is action ki permission nahi hai. Menu se option dobara select karein.");
+    }
+
+
+    if (session.action === 'bet_entry_fee') {
+      const fee = Number(text);
+      if (!Number.isFinite(fee) || fee < 1 || fee > 100000 || Math.round(fee * 100) !== fee * 100) {
+        return ctx.reply('❌ ₹1 se ₹100000 tak valid Entry Fee bhejein.');
+      }
+      if (session.isUserPlaced) {
+        const bal = await getUserDualBalances(uid, session.channel.id);
+        if (bal.total < fee) {
+          return ctx.reply(`❌ Aapka total wallet balance ₹${bal.total.toFixed(2)} hai, jo ₹${fee.toFixed(2)} entry fee se kam hai. Kam amount bhejein ya pehle deposit karein.`);
+        }
+      }
+      setSession(ctx, { ...session, action: 'bet_winner_prize', entryFee: fee });
+      const suggested = (fee * session.maxPlayers * 0.9).toFixed(2);
+      return ctx.reply(
+        `🏆 <b>Winner Prize (₹)</b> kitna rakhna hai?
+` +
+        `<i>(Total pool: ₹${(fee * session.maxPlayers).toFixed(2)} · Suggested: ₹${suggested})</i>
+
+` +
+        `Winner ko milne wala amount ₹ mein bhejein:`,
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    if (session.action === 'bet_winner_prize') {
+      const prize = Number(text);
+      if (!Number.isFinite(prize) || prize < 1 || prize > 1000000 || Math.round(prize * 100) !== prize * 100) {
+        return ctx.reply('❌ Valid Winner Prize amount ₹ mein bhejein.');
+      }
+      const channel = session.channel;
+      if (session.isUserPlaced) {
+        const deduction = await deductDualWalletForEntry(
+          uid,
+          channel.id,
+          session.entryFee,
+          'bet_entry',
+          `${session.gameType === 'arrow' ? 'Arrow 1v1' : 'Ludo 6P'} Bet Creation Entry`
+        );
+        if (!deduction.ok) {
+          setSession(ctx, { action: 'active_channel', channel, admin: isOwner(ctx) });
+          return ctx.reply('❌ Wallet balance kam ho gaya hai. Bet create nahi hui.');
+        }
+      }
+      const createdRows = await supabaseTable('zyntra_bet_games', {
+        method: 'POST',
+        body: [{
+          channel_id: Number(channel.id),
+          game_type: session.gameType,
+          entry_fee: session.entryFee,
+          winner_prize: prize,
+          max_players: session.maxPlayers,
+          status: 'open',
+          created_by: uid
+        }]
+      });
+      const game = createdRows?.[0];
+      if (!game) throw new Error('BET_GAME_CREATE_FAILED');
+
+      // If user placed the bet, auto-assign Slot 1 (🔴 RED) to the creator
+      if (session.isUserPlaced) {
+        const firstSlot = getBetSlotsConfig(session.gameType)[0];
+        const displayName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'Player';
+        const username = ctx.from.username ? `@${ctx.from.username}` : null;
+        await supabaseTable('zyntra_bet_players', {
+          method: 'POST',
+          body: [{
+            game_id: Number(game.id),
+            slot_number: firstSlot.number,
+            slot_label: `${firstSlot.icon} ${firstSlot.name}`,
+            telegram_id: uid,
+            username,
+            display_name: displayName
+          }]
+        });
+      }
+
+      await publishBetGamePost(game);
+      setSession(ctx, { action: 'active_channel', channel, admin: isOwner(ctx) });
+      return ctx.reply(
+        `✅ <b>LIVE BET POST PUBLISH HO GAYA!</b>
+
+` +
+        `📢 Channel: ${contestHtml(channel.channel_name)}
+` +
+        `🎮 Game: ${session.gameType === 'arrow' ? '🎯 Arrow 1v1 (2 Players)' : '🎲 Ludo (6 Players)'}
+` +
+        `💵 Entry Fee: ₹${session.entryFee.toFixed(2)}
+` +
+        `🏆 Winner Prize: ₹${prize.toFixed(2)}` +
+        (session.isUserPlaced ? `
+🏷️ Aapki Side: 🔴 RED (Auto-Joined)` : ''),
+        {
+          parse_mode: 'HTML',
+          ...(session.isUserPlaced
+            ? channelUserDashboardKeyboard(isOwner(ctx) || Boolean(session.admin), isOwner(ctx))
+            : channelAdminKeyboard())
+        }
+      );
+    }
+
+    if (session.action === 'withdraw_details') {
+      if (text.length < 4 || text.length > 120) {
+        return ctx.reply('❌ Valid payout details (UPI ID ya Email/Mobile) bhejein.');
+      }
+      const bal = await getUserDualBalances(uid, session.channel.id);
+      setSession(ctx, { ...session, action: 'withdraw_amount', payoutDetails: text });
+      return ctx.reply(
+        `💰 Kitna amount withdraw karna hai?
+
+` +
+        `🟢 Available Winning Balance: <b>₹${bal.winning.toFixed(2)}</b>
+` +
+        `📌 Minimum: <b>₹20.00</b>
+
+` +
+        `Amount ₹ mein bhejein:`,
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    if (session.action === 'withdraw_amount') {
+      const amount = Number(text);
+      if (!Number.isFinite(amount) || amount < 20 || amount > 100000 || Math.round(amount * 100) !== amount * 100) {
+        return ctx.reply('❌ Minimum ₹20.00 aur maximum ₹100000 tak valid amount bhejein.');
+      }
+      const bal = await getUserDualBalances(uid, session.channel.id);
+      if (bal.winning < amount) {
+        return ctx.reply(`❌ Aapke 🟢 Winning Wallet mein sirf ₹${bal.winning.toFixed(2)} hain (🟡 Deposit balance withdraw nahi ho sakta).`);
+      }
+
+      // Deduct from 🟢 Winning Wallet immediately upon request
+      await supabaseTable('zyntra_wallet_ledger', {
+        method: 'POST',
+        body: [{
+          telegram_id: uid,
+          channel_id: Number(session.channel.id),
+          entry_type: 'withdraw',
+          amount: -amount,
+          note: `Withdraw (${session.method.toUpperCase()}) -> ${session.payoutDetails}`,
+          wallet_type: 'winning'
+        }]
+      });
+
+      const displayName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'User';
+      const wRows = await supabaseTable('zyntra_withdraw_requests', {
+        method: 'POST',
+        body: [{
+          channel_id: Number(session.channel.id),
+          channel_name: session.channel.channel_name,
+          telegram_id: uid,
+          username: ctx.from.username || null,
+          display_name: displayName,
+          method: session.method,
+          payout_details: session.payoutDetails,
+          amount,
+          status: 'pending'
+        }]
+      });
+      const req = wRows?.[0];
+      setSession(ctx, { action: 'active_channel', channel: session.channel, admin: isOwner(ctx) });
+
+      // Notify Owner & Channel Admins
+      const admins = await supabaseRpc('get_channel_admins_and_scanners', {
+        p_channel_id: session.channel.id,
+        p_admin_telegram_id: OWNER_ID
+      }).catch(() => null);
+      const notifyIds = new Set([OWNER_ID, ...((admins?.admins || []).map(a => String(a.telegram_id)))]);
+      const adminMsg =
+        `💸 <b>NEW WITHDRAWAL REQUEST #${req.id}</b>
+
+` +
+        `📢 Channel: ${contestHtml(session.channel.channel_name)}
+` +
+        `👤 User: ${contestHtml(displayName)} (<code>${uid}</code>)
+` +
+        `💰 Amount: <b>₹${amount.toFixed(2)}</b> (🟢 Winning Wallet)
+` +
+        `💳 Method: <b>${session.methodLabel}</b>
+` +
+        `📩 Details: <code>${contestHtml(session.payoutDetails)}</code>`;
+
+      for (const id of notifyIds) {
+        if (id !== OWNER_ID && !(await isChannelPaymentAdmin(id, session.channel.id))) continue;
+        await bot.telegram.sendMessage(id, adminMsg, {
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [[
+              { text: '✅ Approve Payout', callback_data: `wd_approve:${req.id}` },
+              { text: '❌ Reject & Refund', callback_data: `wd_reject:${req.id}` }
+            ]]
+          }
+        }).catch(() => {});
+      }
+
+      return ctx.reply(
+        `✅ <b>Withdrawal Request Submit Ho Gayi!</b>
+
+` +
+        `🆔 Request ID: #${req.id}
+` +
+        `💰 Amount: <b>₹${amount.toFixed(2)}</b>
+` +
+        `💳 Method: ${session.methodLabel}
+` +
+        `📩 Details: <code>${contestHtml(session.payoutDetails)}</code>
+
+` +
+        `Admin verify karke aapke account/gift card par payout bhej dega.`,
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    if (session.action === 'withdraw_reject_reason') {
+      const r = session.request;
+      if (text.length < 3) return ctx.reply('Rejection reason detail mein bhejein.');
+      await supabaseTable(`zyntra_withdraw_requests?id=eq.${r.id}`, {
+        method: 'PATCH',
+        body: {
+          status: 'rejected',
+          reviewed_by: uid,
+          reviewed_at: new Date().toISOString(),
+          reject_reason: text.slice(0, 500)
+        }
+      });
+      // Refund back to 🟢 Winning Wallet
+      await supabaseTable('zyntra_wallet_ledger', {
+        method: 'POST',
+        body: [{
+          telegram_id: String(r.telegram_id),
+          channel_id: Number(r.channel_id),
+          entry_type: 'withdraw_refund',
+          amount: Number(r.amount),
+          note: `Withdraw #${r.id} Rejected Refund`,
+          wallet_type: 'winning'
+        }]
+      });
+      sessions.delete(uid);
+      if (session.review_chat_id && session.review_message_id) {
+        await bot.telegram.editMessageReplyMarkup(session.review_chat_id, session.review_message_id, { inline_keyboard: [] }).catch(() => {});
+      }
+      await bot.telegram.sendMessage(
+        r.telegram_id,
+        `❌ <b>WITHDRAWAL REJECTED</b>
+
+` +
+        `🆔 Request #${r.id} (₹${Number(r.amount).toFixed(2)})
+` +
+        `📝 Reason: ${contestHtml(text.slice(0, 500))}
+
+` +
+        `💰 Amount aapke 🟢 <b>Winning Wallet</b> mein wapas credit kar diya gaya hai.`,
+        { parse_mode: 'HTML' }
+      ).catch(() => {});
+      return ctx.reply(`❌ Withdraw Request #${r.id} REJECTED aur amount user ke Winning Wallet mein refund kar diya gaya.`);
     }
 
     if(session.action==="promo_reward"){
@@ -3576,6 +4538,19 @@ bot.on("text", async ctx => {
   }
   if (key === "Add Votes") {
     return showPaidVoteParticipants(ctx, active?.channel);
+  }
+  if (key === "Join Live Bet") {
+    return showLiveBetsMenu(ctx, active?.channel);
+  }
+  if (key === "Place Bet") {
+    return startCreateBetWizard(ctx, active?.channel, true);
+  }
+  if (key === "Withdraw") {
+    return startWithdrawFlow(ctx, active?.channel);
+  }
+  if (key === "Create Bet Games") {
+    if (!active?.channel) return ctx.reply("Pehle channel select karein.");
+    return startCreateBetWizard(ctx, active.channel, false);
   }
   if (key === "Promo Manager") {
     if (!active?.channel) return ctx.reply("Pehle channel select karein.");
