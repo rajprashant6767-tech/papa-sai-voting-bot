@@ -1610,12 +1610,11 @@ async function showUserProfile(ctx, channel) {
     balance = (ledger || []).reduce((sum, row) => sum + Number(row.amount || 0), 0);
     transactions = (ledger || []).length;
   }
-  const joined = user.created_at ? new Date(user.created_at).toLocaleDateString("en-IN", { timeZone:"Asia/Kolkata" }) : "Not available";
   const status = user.is_blocked ? "Blocked" : "Active";
   const walletBlock = channel?.id
     ? `\n\n💰 <b>WALLET SUMMARY</b>\nAvailable Balance: <b>₹${balance.toFixed(2)}</b>\nTotal Transactions: <b>${transactions}</b>\nChannel: ${contestHtml(channel.channel_name || "Selected channel")}`
     : "\n\n💰 Wallet summary dekhne ke liye pehle channel select karein.";
-  return ctx.reply(`👤 <b>MY PROFILE</b>\n\n<b>Name:</b> ${contestHtml(displayName)}\n<b>Telegram ID:</b> <code>${telegramId}</code>\n<b>Username:</b> ${username ? `@${contestHtml(username)}` : "Not set"}\n<b>Account Status:</b> ${status}\n<b>Joined Date:</b> ${joined}${walletBlock}`, { parse_mode:"HTML" });
+  return ctx.reply(`👤 <b>MY PROFILE</b>\n\n<b>Name:</b> ${contestHtml(displayName)}\n<b>Telegram ID:</b> <code>${telegramId}</code>\n<b>Username:</b> ${username ? `@${contestHtml(username)}` : "Not set"}\n<b>Account Status:</b> ${status}${walletBlock}`, { parse_mode:"HTML" });
 }
 
 async function showPaidVoteParticipants(ctx, channel) {
@@ -1639,10 +1638,52 @@ async function showWalletBalance(ctx, channel) {
 }
 async function showWalletHistory(ctx, channel) {
   if (!channel?.id) return ctx.reply("Pehle channel select karein.");
-  const rows = await supabaseTable(`zyntra_wallet_ledger?select=created_at,entry_type,amount,note&telegram_id=eq.${ctx.from.id}&channel_id=eq.${channel.id}&order=created_at.desc&limit=20`);
+  const rows = await supabaseTable(`zyntra_wallet_ledger?select=created_at,entry_type,amount,note&telegram_id=eq.${ctx.from.id}&channel_id=eq.${channel.id}&order=created_at.desc&limit=40`);
   if (!rows.length) return ctx.reply('📜 Wallet History abhi empty hai.');
-  const body = rows.map((r,i)=>`${i+1}. ${r.entry_type} ${Number(r.amount)>=0?'+':''}₹${Number(r.amount).toFixed(2)}\n${r.note||''}\n${new Date(r.created_at).toLocaleString('en-IN')}`).join('\n\n');
-  return ctx.reply(`📜 WALLET HISTORY\n\n${body}`);
+
+  const deposits = [];
+  const paidVotes = [];
+
+  for (const r of rows) {
+    const type = String(r.entry_type || '').toLowerCase();
+    const amt = Number(r.amount || 0);
+    if (type.includes('vote') || type.includes('paid') || amt < 0) {
+      paidVotes.push(r);
+    } else {
+      deposits.push(r);
+    }
+  }
+
+  const formatEntry = (r, i, isVote) => {
+    const amt = Number(r.amount || 0);
+    const icon = isVote ? '🗳️' : '💳';
+    const sign = amt >= 0 ? '➕' : '➖';
+    const dateStr = formatDate(r.created_at);
+    const noteLine = r.note ? `   📝 ${contestHtml(r.note)}\n` : '';
+    return `${i + 1}. ${icon} ${sign} <b>₹${Math.abs(amt).toFixed(2)}</b>\n${noteLine}   🕒 <i>${dateStr}</i>`;
+  };
+
+  const depositSection = deposits.length
+    ? deposits.slice(0, 15).map((r, i) => formatEntry(r, i, false)).join('\n\n')
+    : '   <i>Koi deposit/reward record nahi hai.</i>';
+
+  const voteSection = paidVotes.length
+    ? paidVotes.slice(0, 15).map((r, i) => formatEntry(r, i, true)).join('\n\n')
+    : '   <i>Koi paid vote record nahi hai.</i>';
+
+  const message =
+    `📜 <b>WALLET HISTORY</b>\n` +
+    `📢 <b>Channel:</b> ${contestHtml(channel.channel_name)}\n\n` +
+    `━━━━━━━━━━━━━━━━━━\n` +
+    `💳 <b>DEPOSIT & REWARDS</b> (${deposits.length})\n` +
+    `━━━━━━━━━━━━━━━━━━\n` +
+    `${depositSection}\n\n` +
+    `━━━━━━━━━━━━━━━━━━\n` +
+    `🗳️ <b>PAID VOTES</b> (${paidVotes.length})\n` +
+    `━━━━━━━━━━━━━━━━━━\n` +
+    `${voteSection}`;
+
+  return ctx.reply(message, { parse_mode: 'HTML' });
 }
 
 /* ---------------- CHANNEL PROMO REWARDS ----------------
@@ -2027,7 +2068,10 @@ async function getContestVoteCounts(contestId) {
   return counts;
 }
 async function contestVotingMarkup(contestId, participantId) {
-  return Markup.inlineKeyboard([[Markup.button.callback('🗳️ Vote', `contest_vote:${contestId}:${participantId}`)]]);
+  return Markup.inlineKeyboard([
+    [Markup.button.callback('🗳️ Vote', `contest_vote:${contestId}:${participantId}`)],
+    [Markup.button.url('💸 Add Paid Votes', contestBotLink(`paid_${contestId}_${participantId}`))]
+  ]);
 }
 async function sendContestParticipantPost(contest, participant) {
   const channel = await refreshChannel(contest.channel_id);
@@ -2404,7 +2448,7 @@ bot.action(/^contest_vote:(\d+):(\d+)$/, async ctx => {
     const person=await supabaseTable(`zyntra_contest_participants?select=id&contest_id=eq.${contestId}&id=eq.${participantId}&is_active=eq.true&limit=1`);
     if(!person?.length) return ctx.answerCbQuery('Participant available nahi hai.',{show_alert:true});
     const priorVote=await supabaseTable(`zyntra_contest_votes?select=id&contest_id=eq.${contestId}&voter_telegram_id=eq.${ctx.from.id}&vote_type=eq.free&is_active=eq.true&limit=1`);
-    if(priorVote?.length) return ctx.answerCbQuery('⚠️ Aap is contest mein pehle hi vote kar chuke hain. Ek contest mein sirf ek vote allowed hai.',{show_alert:true});
+    if(priorVote?.length) return ctx.answerCbQuery('⚠️ Aap is contest mein pehle hi 1 free vote de chuke hain.\n\n👇 Paid Votes add karne ke liye post ke niche "💸 Add Paid Votes" button par click karein!',{show_alert:true});
     await supabaseTable('zyntra_contest_votes',{method:'POST',body:{contest_id:contestId,participant_id:participantId,voter_telegram_id:String(ctx.from.id),is_active:true}});
     const counts=await getContestVoteCounts(contestId), total=counts.get(String(participantId))||0;
     await ctx.answerCbQuery('✅ Aapka ek vote record ho gaya.');
@@ -2418,7 +2462,7 @@ bot.action(/^contest_vote:(\d+):(\d+)$/, async ctx => {
       // Only report a duplicate if a row for this voter actually exists.
       try {
         const existing = await supabaseTable(`zyntra_contest_votes?select=id,is_active&contest_id=eq.${contestId}&voter_telegram_id=eq.${ctx.from.id}&vote_type=eq.free&limit=1`);
-        if (existing?.length) return ctx.answerCbQuery('Aap is contest mein apna ek vote pehle hi de chuke hain. Ek contest mein ek hi vote allowed hai.',{show_alert:true});
+        if (existing?.length) return ctx.answerCbQuery('⚠️ Aap is contest mein pehle hi 1 free vote de chuke hain.\n\n👇 Paid Votes add karne ke liye post ke niche "💸 Add Paid Votes" button par click karein!',{show_alert:true});
       } catch (_) {}
     }
     console.error('Contest vote:',e?.message||e);
@@ -2442,7 +2486,56 @@ bot.on('chat_member', async ctx => {
   } catch(e){console.error('Contest membership update:',e?.message||e);}
 });
 
-bot.start(async ctx => { const payload=String(ctx.startPayload||''); const m=payload.match(/^contest_(\d+)$/); if(m) return registerContestStart(ctx,Number(m[1])); return showMainMenu(ctx); });
+
+async function startPaidVoteDirect(ctx, contestId, participantId) {
+  try {
+    const contest = await getContest(contestId);
+    if (!contest || !contest.registration_open || !['registration_open', 'voting_open'].includes(contest.status) || new Date(contest.end_at).getTime() <= Date.now() || !(Number(contest.paid_vote_rate) > 0)) {
+      return ctx.reply('🔴 Paid Add Votes abhi OFF hai.');
+    }
+    const member = await contestMembership(ctx.from.id, contest);
+    if (!member.ok) {
+      return ctx.reply('❌ Paid votes ke liye pehle contest channel join karein.', member.channel ? channelJoinKeyboard([member.channel]) : undefined);
+    }
+    const person = await supabaseTable(`zyntra_contest_participants?select=id,participant_name&contest_id=eq.${Number(contestId)}&id=eq.${Number(participantId)}&is_active=eq.true&limit=1`);
+    if (!person?.length) {
+      return ctx.reply('❌ Participant available nahi hai.');
+    }
+    const channel = await refreshChannel(contest.channel_id);
+    if (channel) {
+      await rememberUserChannel(ctx, channel).catch(() => {});
+    }
+    const ledger = await supabaseTable(`zyntra_wallet_ledger?select=amount&telegram_id=eq.${ctx.from.id}&channel_id=eq.${contest.channel_id}`);
+    const balance = (ledger || []).reduce((sum, row) => sum + Number(row.amount || 0), 0);
+    setSession(ctx, {
+      action: 'paid_vote_amount',
+      contest_id: Number(contestId),
+      participant_id: Number(participantId),
+      channel,
+      admin: isOwner(ctx)
+    });
+    return ctx.reply(
+      `🗳️ <b>PAID ADD VOTES</b>\n\n` +
+      `👤 <b>Participant:</b> ${contestHtml(person[0].participant_name)}\n` +
+      `💸 <b>Rate:</b> ₹1 = ${formatContestVotes(contest.paid_vote_rate)} vote(s)\n` +
+      `💰 <b>Wallet Balance:</b> ₹${balance.toFixed(2)}\n\n` +
+      `Kitna amount use karna hai? Amount ₹ mein bhejein (maximum ₹${balance.toFixed(2)}):`,
+      { parse_mode: 'HTML' }
+    );
+  } catch (e) {
+    console.error('Direct paid vote start:', e?.message || e);
+    return ctx.reply('❌ Request process nahi ho saki. Dobara try karein.');
+  }
+}
+
+bot.start(async ctx => {
+  const payload = String(ctx.startPayload || '');
+  const mContest = payload.match(/^contest_(\d+)$/);
+  if (mContest) return registerContestStart(ctx, Number(mContest[1]));
+  const mPaid = payload.match(/^paid_(\d+)_(\d+)$/);
+  if (mPaid) return startPaidVoteDirect(ctx, Number(mPaid[1]), Number(mPaid[2]));
+  return showMainMenu(ctx);
+});
 bot.command("menu", showMainMenu);
 
 bot.command("cancel", async ctx => {
