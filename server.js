@@ -594,13 +594,18 @@ async function getAnnouncementRecipients(channelId = null) {
 }
 
 async function getAnnouncementStats(id) {
-  const [reactionRows, commentRows] = await Promise.all([
+  const [reactionRows, commentRows, deliveryRows] = await Promise.all([
     supabaseTable(`zyntra_announcement_reactions?select=reaction&announcement_id=eq.${id}`),
-    supabaseTable(`zyntra_announcement_comments?select=id&announcement_id=eq.${id}`)
+    supabaseTable(`zyntra_announcement_comments?select=id&announcement_id=eq.${id}`),
+    supabaseTable(`zyntra_announcement_deliveries?select=id&announcement_id=eq.${id}`)
   ]);
   const counts = {};
   for (const row of reactionRows || []) counts[row.reaction] = (counts[row.reaction] || 0) + 1;
-  return { counts, comments: (commentRows || []).length };
+  return {
+    counts,
+    comments: (commentRows || []).length,
+    views: (deliveryRows || []).length
+  };
 }
 
 const DEFAULT_ANNOUNCEMENT_EMOJIS = ["👍", "❤️", "😂", "🔥"];
@@ -660,11 +665,25 @@ async function getAnnouncement(id) {
 async function announcementMarkup(id) {
   const [stats, announcement] = await Promise.all([getAnnouncementStats(id), getAnnouncement(id)]);
   const emojis = Array.isArray(announcement?.reaction_emojis) && announcement.reaction_emojis.length
-    ? announcement.reaction_emojis.slice(0, 8) : DEFAULT_ANNOUNCEMENT_EMOJIS;
-  const buttons = emojis.map((emoji, index) => Markup.button.callback(`${emoji} ${stats.counts[emoji] || 0}`, `ann_react:${id}:e${index}`));
+    ? announcement.reaction_emojis.slice(0, 8)
+    : DEFAULT_ANNOUNCEMENT_EMOJIS;
+
+  const buttons = emojis.map((emoji, index) =>
+    Markup.button.callback(
+      `${emoji}${stats.counts[emoji] ? " " + stats.counts[emoji] : ""}`,
+      `ann_react:${id}:e${index}`
+    )
+  );
+
   const rows = [];
   for (let i = 0; i < buttons.length; i += 4) rows.push(buttons.slice(i, i + 4));
-  rows.push([Markup.button.callback(`💬 Comments (${stats.comments})`, `ann_comments:${id}`)]);
+
+  const viewText = `👁️ ${stats.views || 0}`;
+  const commentLabel = stats.comments > 0
+    ? `💬 ${stats.comments} Comment${stats.comments > 1 ? "s" : ""} · ${viewText}`
+    : `💬 Leave a comment · ${viewText}`;
+
+  rows.push([Markup.button.callback(commentLabel, `ann_comments:${id}`)]);
   return Markup.inlineKeyboard(rows);
 }
 
@@ -681,9 +700,10 @@ function escapeAnnouncementHtml(value) {
 }
 
 async function buildAnnouncementCommentsView(ctx, id) {
-  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,message_text,created_at`);
+  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,channel_name,message_text,created_at`);
   const announcement = rows?.[0];
   if (!announcement) return null;
+
   if (announcement.scope === "channel") {
     const mapped = await supabaseTable(`zyntra_user_channels?select=telegram_id&telegram_id=eq.${ctx.from.id}&channel_id=eq.${announcement.channel_id}`);
     if (!mapped?.length) return { error: "Ye channel announcement aapke liye nahi hai." };
@@ -692,26 +712,40 @@ async function buildAnnouncementCommentsView(ctx, id) {
     if (!known?.length) return { error: "Pehle bot start karein." };
   }
 
-  const comments = await supabaseTable(`zyntra_announcement_comments?select=telegram_id,comment_text,created_at&announcement_id=eq.${id}&order=created_at.asc&limit=50`);
+  const comments = await supabaseTable(
+    `zyntra_announcement_comments?select=telegram_id,comment_text,created_at&announcement_id=eq.${id}&order=created_at.asc&limit=50`
+  );
   const userIds = [...new Set((comments || []).map(c => String(c.telegram_id)))];
   const profiles = userIds.length
     ? await supabaseTable(`zyntra_bot_users?select=telegram_id,username,display_name&telegram_id=in.(${userIds.map(encodeURIComponent).join(",")})`)
     : [];
   const profileMap = new Map((profiles || []).map(u => [String(u.telegram_id), u]));
-  const commentLines = (comments || []).map((c, i) => {
+
+  const commentLines = (comments || []).map(c => {
     const profile = profileMap.get(String(c.telegram_id));
     const name = profile?.display_name || (profile?.username ? `@${profile.username}` : `User ${String(c.telegram_id).slice(-4)}`);
-    const date = c.created_at ? new Date(c.created_at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" }) : "";
-    return `<b>${i + 1}. ${escapeAnnouncementHtml(name)}</b>${date ? `  <i>${escapeAnnouncementHtml(date)}</i>` : ""}\n${escapeAnnouncementHtml(c.comment_text)}`;
+    const time = c.created_at
+      ? new Date(c.created_at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" })
+      : "";
+    return `👤 <b>${escapeAnnouncementHtml(name)}</b>${time ? ` · <i>${escapeAnnouncementHtml(time)}</i>` : ""}\n${escapeAnnouncementHtml(c.comment_text)}`;
   });
-  const original = escapeAnnouncementHtml(announcement.message_text);
-  const body = `💬 <b>Discussion</b>  ·  ${comments?.length || 0} comments\n\n` +
-    `📣 <b>Original announcement</b>\n${original}\n\n` +
+
+  const headerTitle = announcement.scope === "global"
+    ? "Global Announcement"
+    : (announcement.channel_name || "Channel Announcement");
+
+  const body =
+    `📣 <b>${escapeAnnouncementHtml(headerTitle)}</b>\n` +
+    `${escapeAnnouncementHtml(announcement.message_text)}\n\n` +
     `━━━━━━━━━━━━━━━━━━\n` +
-    (commentLines.length ? commentLines.join("\n\n") : `<i>Abhi koi comment nahi hai. Discussion shuru karein!</i>`);
+    `💬 <b>Discussion Thread</b> (${comments?.length || 0})\n\n` +
+    (commentLines.length ? commentLines.join("\n\n") : `<i>Abhi koi comment nahi hai. Pehla comment karein!</i>`);
+
   const markup = Markup.inlineKeyboard([
-    [Markup.button.callback("✍️ Add comment", `ann_comment:${id}`)]
+    [Markup.button.callback("✍️ Write a comment", `ann_comment:${id}`)],
+    [Markup.button.callback("🔄 Refresh Discussion", `ann_comments:${id}`)]
   ]);
+
   return { body, markup };
 }
 
