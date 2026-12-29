@@ -5283,7 +5283,17 @@ const server = app.listen(PORT, async () => {
   console.log(`${BOT_NAME} running on port ${PORT}`);
 
   try {
-    botInfo = await bot.telegram.getMe();
+    // ECONNRESET se bachne ke liye 5 baar retry karega
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      try {
+        botInfo = await bot.telegram.getMe();
+        break;
+      } catch (err) {
+        if (attempt === 5) throw err;
+        console.warn(`getMe() retry ${attempt}/5 failed (${err.code || err.message}), retrying in 3s...`);
+        await new Promise(r => setTimeout(r, 3000));
+      }
+    }
     await loadOwnerSettings();
 
     if (botInfo.username !== BOT_USERNAME) {
