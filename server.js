@@ -3286,19 +3286,36 @@ bot.action(/^wd_method:(upi|amazon|playstore)$/, async ctx => {
     amazon: '🛒 Amazon Gift Card',
     playstore: '▶️ Google Play Store Gift Card'
   };
-  const prompts = {
-    upi: 'Apni <b>UPI ID</b> bhejein (example: name@oksbi):',
-    amazon: 'Apni <b>Email ID ya Mobile Number</b> bhejein jis par Amazon Gift Card code bheja jayega:',
-    playstore: 'Apni <b>Email ID ya Mobile Number</b> bhejein jis par Play Store Redeem Code bheja jayega:'
-  };
+  await ctx.answerCbQuery();
+
+  if (method === 'upi') {
+    setSession(ctx, {
+      ...s,
+      action: 'withdraw_details',
+      method,
+      methodLabel: labels[method]
+    });
+    return ctx.reply(`Selected: <b>${labels[method]}</b>\n\nApni <b>UPI ID</b> bhejein (example: name@oksbi):\nCancel: /cancel`, { parse_mode: 'HTML' });
+  }
+
+  // Amazon & Play Store: NO mobile/email needed — code is delivered directly inside the bot after admin approval
+  const bal = await getUserDualBalances(ctx.from.id, s.channel.id);
   setSession(ctx, {
     ...s,
-    action: 'withdraw_details',
+    action: 'withdraw_amount',
     method,
-    methodLabel: labels[method]
+    methodLabel: labels[method],
+    payoutDetails: 'In-Bot Redeem Code'
   });
-  await ctx.answerCbQuery();
-  return ctx.reply(`Selected: <b>${labels[method]}</b>\n\n${prompts[method]}\nCancel: /cancel`, { parse_mode: 'HTML' });
+  return ctx.reply(
+    `Selected: <b>${labels[method]}</b>\n\n` +
+    `🎁 <i>Redeem code aapko seedha isi bot chat mein milega (email/mobile ki zaroorat nahi).</i>\n\n` +
+    `💰 Kitna amount withdraw karna hai?\n` +
+    `🟢 Available Winning Balance: <b>₹${bal.winning.toFixed(2)}</b>\n` +
+    `📌 Minimum: <b>₹20.00</b>\n\n` +
+    `Amount ₹ mein bhejein:\nCancel: /cancel`,
+    { parse_mode: 'HTML' }
+  );
 });
 
 bot.action(/^wd_approve:(\d+)$/, async ctx => {
@@ -3312,6 +3329,24 @@ bot.action(/^wd_approve:(\d+)$/, async ctx => {
     if (r.status !== 'pending') {
       await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
       return ctx.answerCbQuery(`Already ${r.status.toUpperCase()}`, { show_alert: true });
+    }
+    if (r.method === 'amazon' || r.method === 'playstore') {
+      setSession(ctx, {
+        action: 'withdraw_approve_code',
+        request: r,
+        review_chat_id: ctx.chat.id,
+        review_message_id: ctx.callbackQuery.message.message_id
+      });
+      await ctx.answerCbQuery();
+      const cardLabel = r.method === 'amazon' ? '🛒 Amazon Gift Card' : '▶️ Google Play Store Gift Card';
+      return ctx.reply(
+        `✅ <b>APPROVE ${cardLabel} #${r.id}</b>\n\n` +
+        `💰 Amount: <b>₹${Number(r.amount).toFixed(2)}</b>\n` +
+        `👤 User ID: <code>${r.telegram_id}</code>\n\n` +
+        `Ab <b>Redeem Code</b> paste/send karein. Bot ye code seedha user ko bhej dega:\n\n` +
+        `Cancel: /cancel`,
+        { parse_mode: 'HTML' }
+      );
     }
     await supabaseTable(`zyntra_withdraw_requests?id=eq.${r.id}`, {
       method: 'PATCH',
@@ -3962,7 +3997,7 @@ bot.on("text", async ctx => {
     const userPaidVoteSession = session.action === 'paid_vote_amount';
     const userBetSession = Boolean(session.isUserPlaced) && ["bet_select_game", "bet_entry_fee", "bet_winner_prize"].includes(session.action);
     const userWithdrawSession = ["withdraw_method", "withdraw_details", "withdraw_amount"].includes(session.action);
-    const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason", "withdraw_reject_reason"].includes(session.action) &&
+    const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason", "withdraw_reject_reason", "withdraw_approve_code"].includes(session.action) &&
       await isChannelPaymentAdmin(uid, session.request?.channel_id).catch(() => false);
 
     if (!isOwner(ctx) && !adminSession && !userDepositSession && !userPromoSession && !userContestSession && !userPaidVoteSession && !userBetSession && !userWithdrawSession && !authorizedDepositReview &&
@@ -4226,6 +4261,42 @@ bot.on("text", async ctx => {
         `📩 Details: <code>${contestHtml(session.payoutDetails)}</code>\n\n` +
         `Admin verify karke aapke account/gift card par payout bhej dega.`,
         { parse_mode: 'HTML' }
+      );
+    }
+
+    if (session.action === 'withdraw_approve_code') {
+      const r = session.request;
+      const redeemCode = text.trim();
+      if (redeemCode.length < 4 || redeemCode.length > 100) {
+        return ctx.reply('❌ Valid Redeem Code bhejein (4 se 100 characters). Cancel: /cancel');
+      }
+      await supabaseTable(`zyntra_withdraw_requests?id=eq.${r.id}`, {
+        method: 'PATCH',
+        body: {
+          status: 'approved',
+          reviewed_by: uid,
+          reviewed_at: new Date().toISOString(),
+          payout_details: redeemCode
+        }
+      });
+      sessions.delete(uid);
+      if (session.review_chat_id && session.review_message_id) {
+        await bot.telegram.editMessageReplyMarkup(session.review_chat_id, session.review_message_id, { inline_keyboard: [] }).catch(() => {});
+      }
+      const cardLabel = r.method === 'amazon' ? '🛒 Amazon Gift Card' : '▶️ Google Play Store Gift Card';
+      await bot.telegram.sendMessage(
+        r.telegram_id,
+        `🎉 <b>WITHDRAWAL APPROVED — REDEEM CODE!</b>\n\n` +
+        `🆔 Request #${r.id}\n` +
+        `💰 Amount: <b>₹${Number(r.amount).toFixed(2)}</b>\n` +
+        `💳 Method: <b>${cardLabel}</b>\n\n` +
+        `🎁 <b>Aapka Redeem Code:</b>\n<code>${contestHtml(redeemCode)}</code>\n\n` +
+        `<i>Code par tap karke copy karein aur redeem kar lein!</i>`,
+        { parse_mode: 'HTML' }
+      ).catch(() => {});
+      return ctx.reply(
+        `✅ <b>Withdraw Request #${r.id} APPROVED!</b>\n\n🎁 Redeem Code user (<code>${r.telegram_id}</code>) ko bot mein bhej diya gaya hai.`,
+        { parse_mode: 'HTML', ...(isOwner(ctx) ? ownerKeyboard() : channelAdminKeyboard()) }
       );
     }
 
