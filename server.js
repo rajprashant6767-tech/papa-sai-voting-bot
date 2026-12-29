@@ -353,7 +353,8 @@ const BUTTONS = {
     allUsers: "👥 User Management",
     payments: "💳 Payment Records",
     history: "📜 Broadcast History",
-    deleteData: "🧹 Delete Data"
+    deleteData: "🧹 Delete Data",
+    giveWinning: "🟢 Send Winning ₹"
   },
 
   user: {
@@ -419,6 +420,7 @@ function ownerKeyboard() {
     [b.reports, b.logs],
     [b.allUsers, b.payments],
     [b.history],
+    [b.giveWinning],
     [b.deleteData],
     ["↩️ Back to User Dashboard"]
   ]).resize();
@@ -594,18 +596,13 @@ async function getAnnouncementRecipients(channelId = null) {
 }
 
 async function getAnnouncementStats(id) {
-  const [reactionRows, commentRows, deliveryRows] = await Promise.all([
+  const [reactionRows, commentRows] = await Promise.all([
     supabaseTable(`zyntra_announcement_reactions?select=reaction&announcement_id=eq.${id}`),
-    supabaseTable(`zyntra_announcement_comments?select=id&announcement_id=eq.${id}`),
-    supabaseTable(`zyntra_announcement_deliveries?select=id&announcement_id=eq.${id}`)
+    supabaseTable(`zyntra_announcement_comments?select=id&announcement_id=eq.${id}`)
   ]);
   const counts = {};
   for (const row of reactionRows || []) counts[row.reaction] = (counts[row.reaction] || 0) + 1;
-  return {
-    counts,
-    comments: (commentRows || []).length,
-    views: (deliveryRows || []).length
-  };
+  return { counts, comments: (commentRows || []).length };
 }
 
 const DEFAULT_ANNOUNCEMENT_EMOJIS = ["👍", "❤️", "😂", "🔥"];
@@ -665,25 +662,11 @@ async function getAnnouncement(id) {
 async function announcementMarkup(id) {
   const [stats, announcement] = await Promise.all([getAnnouncementStats(id), getAnnouncement(id)]);
   const emojis = Array.isArray(announcement?.reaction_emojis) && announcement.reaction_emojis.length
-    ? announcement.reaction_emojis.slice(0, 8)
-    : DEFAULT_ANNOUNCEMENT_EMOJIS;
-
-  const buttons = emojis.map((emoji, index) =>
-    Markup.button.callback(
-      `${emoji}${stats.counts[emoji] ? " " + stats.counts[emoji] : ""}`,
-      `ann_react:${id}:e${index}`
-    )
-  );
-
+    ? announcement.reaction_emojis.slice(0, 8) : DEFAULT_ANNOUNCEMENT_EMOJIS;
+  const buttons = emojis.map((emoji, index) => Markup.button.callback(`${emoji} ${stats.counts[emoji] || 0}`, `ann_react:${id}:e${index}`));
   const rows = [];
   for (let i = 0; i < buttons.length; i += 4) rows.push(buttons.slice(i, i + 4));
-
-  const viewText = `👁️ ${stats.views || 0}`;
-  const commentLabel = stats.comments > 0
-    ? `💬 ${stats.comments} Comment${stats.comments > 1 ? "s" : ""} · ${viewText}`
-    : `💬 Leave a comment · ${viewText}`;
-
-  rows.push([Markup.button.callback(commentLabel, `ann_comments:${id}`)]);
+  rows.push([Markup.button.callback(`💬 Comments (${stats.comments})`, `ann_comments:${id}`)]);
   return Markup.inlineKeyboard(rows);
 }
 
@@ -700,10 +683,9 @@ function escapeAnnouncementHtml(value) {
 }
 
 async function buildAnnouncementCommentsView(ctx, id) {
-  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,channel_name,message_text,created_at`);
+  const rows = await supabaseTable(`zyntra_announcements?id=eq.${id}&select=id,scope,channel_id,message_text,created_at`);
   const announcement = rows?.[0];
   if (!announcement) return null;
-
   if (announcement.scope === "channel") {
     const mapped = await supabaseTable(`zyntra_user_channels?select=telegram_id&telegram_id=eq.${ctx.from.id}&channel_id=eq.${announcement.channel_id}`);
     if (!mapped?.length) return { error: "Ye channel announcement aapke liye nahi hai." };
@@ -712,40 +694,26 @@ async function buildAnnouncementCommentsView(ctx, id) {
     if (!known?.length) return { error: "Pehle bot start karein." };
   }
 
-  const comments = await supabaseTable(
-    `zyntra_announcement_comments?select=telegram_id,comment_text,created_at&announcement_id=eq.${id}&order=created_at.asc&limit=50`
-  );
+  const comments = await supabaseTable(`zyntra_announcement_comments?select=telegram_id,comment_text,created_at&announcement_id=eq.${id}&order=created_at.asc&limit=50`);
   const userIds = [...new Set((comments || []).map(c => String(c.telegram_id)))];
   const profiles = userIds.length
     ? await supabaseTable(`zyntra_bot_users?select=telegram_id,username,display_name&telegram_id=in.(${userIds.map(encodeURIComponent).join(",")})`)
     : [];
   const profileMap = new Map((profiles || []).map(u => [String(u.telegram_id), u]));
-
-  const commentLines = (comments || []).map(c => {
+  const commentLines = (comments || []).map((c, i) => {
     const profile = profileMap.get(String(c.telegram_id));
     const name = profile?.display_name || (profile?.username ? `@${profile.username}` : `User ${String(c.telegram_id).slice(-4)}`);
-    const time = c.created_at
-      ? new Date(c.created_at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" })
-      : "";
-    return `👤 <b>${escapeAnnouncementHtml(name)}</b>${time ? ` · <i>${escapeAnnouncementHtml(time)}</i>` : ""}\n${escapeAnnouncementHtml(c.comment_text)}`;
+    const date = c.created_at ? new Date(c.created_at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" }) : "";
+    return `<b>${i + 1}. ${escapeAnnouncementHtml(name)}</b>${date ? `  <i>${escapeAnnouncementHtml(date)}</i>` : ""}\n${escapeAnnouncementHtml(c.comment_text)}`;
   });
-
-  const headerTitle = announcement.scope === "global"
-    ? "Global Announcement"
-    : (announcement.channel_name || "Channel Announcement");
-
-  const body =
-    `📣 <b>${escapeAnnouncementHtml(headerTitle)}</b>\n` +
-    `${escapeAnnouncementHtml(announcement.message_text)}\n\n` +
+  const original = escapeAnnouncementHtml(announcement.message_text);
+  const body = `💬 <b>Discussion</b>  ·  ${comments?.length || 0} comments\n\n` +
+    `📣 <b>Original announcement</b>\n${original}\n\n` +
     `━━━━━━━━━━━━━━━━━━\n` +
-    `💬 <b>Discussion Thread</b> (${comments?.length || 0})\n\n` +
-    (commentLines.length ? commentLines.join("\n\n") : `<i>Abhi koi comment nahi hai. Pehla comment karein!</i>`);
-
+    (commentLines.length ? commentLines.join("\n\n") : `<i>Abhi koi comment nahi hai. Discussion shuru karein!</i>`);
   const markup = Markup.inlineKeyboard([
-    [Markup.button.callback("✍️ Write a comment", `ann_comment:${id}`)],
-    [Markup.button.callback("🔄 Refresh Discussion", `ann_comments:${id}`)]
+    [Markup.button.callback("✍️ Add comment", `ann_comment:${id}`)]
   ]);
-
   return { body, markup };
 }
 
@@ -2034,6 +2002,15 @@ async function ownerOnlyCallback(ctx) {
   if (!isOwner(ctx)) { await ctx.answerCbQuery("Owner only", { show_alert: true }); return false; }
   return true;
 }
+
+bot.action(/^owner_give_win_ch:(\d+)$/, async ctx => {
+  if (!(await ownerOnlyCallback(ctx))) return;
+  const channel = (await loadOwnerChannels()).find(c => String(c.id) === String(ctx.match[1]));
+  if (!channel) return ctx.answerCbQuery("Channel nahi mila.", { show_alert: true });
+  await ctx.answerCbQuery();
+  setSession(ctx, { action: "owner_give_win_user", channel });
+  return ctx.reply(`🟢 Channel: ${channel.channel_name}\n\nJis user ko 🟢 Winning ₹ bhejna hai uska **Telegram numeric ID** bhejein:\n\nCancel: /cancel`);
+});
 
 bot.action("owner_delete_menu", async ctx => {
   if (!(await ownerOnlyCallback(ctx))) return;
@@ -4534,6 +4511,42 @@ bot.on("text", async ctx => {
       return processAddChannel(ctx, text);
     }
 
+    if (session.action === "owner_give_win_user") {
+      if (!isOwner(ctx)) return ctx.reply("Owner only.");
+      if (!/^\d{5,20}$/.test(text)) {
+        return ctx.reply("❌ Valid numeric Telegram ID bhejein (jaise: 123456789). Cancel: /cancel");
+      }
+      setSession(ctx, { ...session, action: "owner_give_win_amount", targetTelegramId: text });
+      return ctx.reply(`✅ User ID: ${text}\n\nAb amount bhejein kitna 🟢 Winning ₹ dena hai (₹1 se ₹100000):\n\nCancel: /cancel`);
+    }
+
+    if (session.action === "owner_give_win_amount") {
+      if (!isOwner(ctx)) return ctx.reply("Owner only.");
+      const amount = Number(text);
+      if (!Number.isFinite(amount) || amount < 1 || amount > 100000 || Math.round(amount * 100) !== amount * 100) {
+        return ctx.reply("❌ Valid amount bhejein (minimum ₹1, maximum ₹100000). Cancel: /cancel");
+      }
+      const res = await supabaseRpc("zyntra_owner_add_winning_balance", {
+        p_owner_telegram_id: OWNER_ID,
+        p_target_telegram_id: session.targetTelegramId,
+        p_channel_id: Number(session.channel.id),
+        p_amount: amount,
+        p_note: "🟢 Winning ₹ credited by Owner"
+      });
+      sessions.delete(uid);
+      if (!res?.ok) {
+        return ctx.reply(`❌ Transfer fail hua: ${res?.message || "Database error"}`, ownerKeyboard());
+      }
+      await bot.telegram.sendMessage(
+        session.targetTelegramId,
+        `🎉 Congratulations!\n\nOwner ne aapke **${session.channel.channel_name}** wallet mein **🟢 ₹${Number(res.amount).toFixed(2)}** Winning Balance credit kiya hai.\n💰 Updated Balance: ₹${Number(res.new_balance).toFixed(2)}`
+      ).catch(() => {});
+      return ctx.reply(
+        `✅ WINNING ₹ SENT!\n\n👤 User ID: ${session.targetTelegramId}\n📢 Channel: ${session.channel.channel_name}\n🟢 Added: ₹${Number(res.amount).toFixed(2)}\n💰 New Balance: ₹${Number(res.new_balance).toFixed(2)}`,
+        ownerKeyboard()
+      );
+    }
+
     if (session.action === "pause_pick") {
       const index = Number(text) - 1;
 
@@ -4965,6 +4978,16 @@ bot.on("text", async ctx => {
       if (key === "Payment Records") return showOwnerPayments(ctx, 0);
       if (key === "Broadcast History") return showOwnerBroadcasts(ctx, 0);
       if (key === "Delete Data") return showOwnerDeleteData(ctx);
+      if (key === "Send Winning ₹") {
+        const channels = await loadOwnerChannels();
+        if (!channels.length) return ctx.reply("Pehle channel add karein.", ownerKeyboard());
+        return ctx.reply(
+          "🟢 SEND WINNING ₹\n\nPehle woh channel select karein jiske wallet mein 🟢 Winning ₹ bhejne hain:",
+          Markup.inlineKeyboard(
+            channels.map(c => [Markup.button.callback(`📢 ${c.channel_name}`, `owner_give_win_ch:${c.id}`)])
+          )
+        );
+      }
 
     } catch (e) {
       console.error(e);
