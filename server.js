@@ -345,9 +345,8 @@ async function showOwnerSettings(ctx) {
 }
 
 async function showOwnerDeleteData(ctx) {
-  return ctx.reply("🧹 DELETE DATA\n\nChoose carefully. Channel connections/configurations will remain saved.\n\n1. Clear All Bot Data: deletes all ZYNTRA application records across every channel.\n2. Specific Channel Data: deletes only the selected channel's related records; the channel remains connected.", Markup.inlineKeyboard([
+  return ctx.reply("🧹 DELETE DATA\n\nClear All Bot Data: deletes all application records across the entire bot. Channel connections/configurations will remain saved.", Markup.inlineKeyboard([
     [Markup.button.callback("⚠️ Clear All Bot Data", "owner_delete_all_confirm")],
-    [Markup.button.callback("📢 Specific Channel Data", "owner_delete_channel_list")],
     [Markup.button.callback("↩️ Back", "owner_delete_back")]
   ]));
 }
@@ -367,7 +366,7 @@ const BUTTONS = {
     manageChannels: "📢 Manage Channels",
     removeChannel: "🗑️ Remove Channel",
     pause: "⏸️ Pause / Resume Channel",
-    channelAdmins: "🛡️ Manage Global Admins",
+    channelAdmins: "🛡️ Manage Admins",
     ownerPanel: "👑 Owner Panel",
     adminPanel: "🛡️ Admin Panel",
     backDashboard: "↩️ Back to Channel Dashboard",
@@ -769,7 +768,7 @@ async function showChannelDashboard(ctx, channel, admin = false) {
     : `\n\n⏸️ Channel paused hai.\nReason: ${channel.pause_reason || "Owner ne temporarily pause kiya hai."}`;
 
   return ctx.reply(
-    `👋 <b>${BOT_NAME}</b> — Dashboard\n\n🌐 <b>Global Wallet</b> active hai (sabhi channels ke liye ek hi wallet).${statusLine}`,
+    `👋 <b>${BOT_NAME}</b> — Dashboard${statusLine}`,
     { parse_mode: "HTML", ...channelUserDashboardKeyboard(adminUser, ownerUser) }
   );
 }
@@ -1418,8 +1417,8 @@ async function refreshChannel(channelId) {
 
 
 // ---------------- ZYNTRA DEPOSIT + SCANNER CONFIG ----------------
-async function getScannerConfig(channelId) {
-  const rows = await supabaseTable(`zyntra_scanner_configs?select=*&channel_id=eq.${channelId}&limit=1`);
+async function getScannerConfig(_channelId = null) {
+  const rows = await supabaseTable(`zyntra_scanner_configs?select=*&order=updated_at.desc&limit=1`);
   return rows?.[0] || null;
 }
 async function saveScannerConfig(channel, data) {
@@ -1429,14 +1428,12 @@ async function saveScannerConfig(channel, data) {
   return supabaseTable('zyntra_scanner_configs', {method:'POST', body:payload});
 }
 async function startScannerConfig(ctx) {
-  const channels = await loadOwnerChannels();
-  if (!channels.length) return ctx.reply('Pehle channel add karein.', ownerKeyboard());
-  const buttons = [];
-  for (const c of channels) {
-    const cfg = await getScannerConfig(c.id).catch(()=>null);
-    buttons.push([Markup.button.callback(`${cfg ? '✅' : '⚪'} ${c.channel_name}${cfg ? ' — Configured' : ' — Not set'}`, `scanner_cfg:${c.id}`)]);
-  }
-  return ctx.reply('🔍 SCANNER CONFIGURATION\n\nChannel select karein. Har channel ka scanner alag save hoga.', Markup.inlineKeyboard(buttons));
+  const channels = await loadOwnerChannels().catch(() => []);
+  const targetChannel = channels[0] || { id: 0, channel_id: "0", channel_name: "Bot" };
+  const cfg = await getScannerConfig().catch(() => null);
+  setSession(ctx, { action: 'scanner_upload_qr', channel: targetChannel });
+  const status = cfg ? `✅ Current UPI: ${cfg.upi_id} (${cfg.account_name})` : '⚪ Abhi koi scanner set nahi hai.';
+  return ctx.reply(`🔍 SCANNER CONFIGURATION\n${status}\n\nNaya UPI scanner QR image upload karein (ye poore bot ke liye ek hi hoga). Cancel: /cancel`);
 }
 async function isChannelPaymentAdmin(telegramId, _channelId = null) {
   if (String(telegramId) === OWNER_ID) return true;
@@ -1732,8 +1729,7 @@ async function showPaidVoteParticipants(ctx, channel) {
 async function showWalletBalance(ctx, _channel = null) {
   const bal = await getUserDualBalances(ctx.from.id);
   return ctx.reply(
-    `💰 <b>GLOBAL WALLET BALANCE</b>\n` +
-    `<i>(Ye balance sabhi channels mein common hai)</i>\n\n` +
+    `💰 <b>WALLET BALANCE</b>\n\n` +
     `🟡 <b>Deposit Wallet:</b> ₹${bal.deposit.toFixed(2)}\n` +
     `<i>(Used for Paid Votes & Joining Bets)</i>\n\n` +
     `🟢 <b>Winning Wallet:</b> ₹${bal.winning.toFixed(2)}\n` +
@@ -1756,8 +1752,7 @@ function walletHistoryMenuKeyboard(channelId) {
 async function showWalletHistory(ctx, channel) {
   const cid = channel?.id || 0;
   return ctx.reply(
-    `📜 <b>GLOBAL WALLET HISTORY</b>\n` +
-    `<i>(Sabhi channels ke transactions ek jagah)</i>\n\n` +
+    `📜 <b>WALLET HISTORY</b>\n\n` +
     `Kis category ki history dekhni hai? Neeche se select karein:`,
     { parse_mode: 'HTML', ...walletHistoryMenuKeyboard(cid) }
   );
@@ -1807,7 +1802,7 @@ async function showWalletHistoryCategory(ctx, channelId, category) {
 
   const msg =
     `${meta.title} (${filtered.length})\n` +
-    `🌐 <b>Global Wallet</b> (All Channels)\n` +
+    `💰 <b>Wallet & Account</b>\n` +
     `━━━━━━━━━━━━━━━━━━\n` +
     `${body}`;
 
@@ -1871,11 +1866,11 @@ async function ensurePromoAdmin(ctx,channel) {
 async function showPromoManager(ctx,channel) {
   if(!(await ensurePromoAdmin(ctx,channel))) return ctx.reply("❌ Sirf selected channel ka assigned admin Promo Manager use kar sakta hai.");
   setSession(ctx,{action:"active_channel",channel,admin:true});
-  return ctx.reply(`🎁 PROMO MANAGER\n\nChannel: ${channel.channel_name}\n\nHar successful redemption par ₹ reward isi channel ke user wallet mein credit hoga.`,promoManagerKeyboard());
+  return ctx.reply(`🎁 PROMO MANAGER\n\nHar successful redemption par ₹ reward user ke wallet mein credit hoga.`,promoManagerKeyboard());
 }
 async function showChannelPromos(ctx,channel) {
   if(!(await ensurePromoAdmin(ctx,channel))) return ctx.answerCbQuery("Permission nahi hai.",{show_alert:true});
-  const rows=await supabaseTable(`zyntra_channel_promos?select=id,promo_code,reward_amount,max_redemptions,redeemed_count,status,starts_at,ends_at&channel_id=eq.${Number(channel.id)}&status=eq.active&order=created_at.desc&limit=25`);
+  const rows=await supabaseTable(`zyntra_channel_promos?select=id,promo_code,reward_amount,max_redemptions,redeemed_count,status,starts_at,ends_at&status=eq.active&order=created_at.desc&limit=25`);
   if(!rows?.length) { await ctx.answerCbQuery(); return ctx.reply("📋 Is channel par koi active promo nahi hai.",promoManagerKeyboard()); }
   const buttons=[];
   const body=rows.map((p,i)=>{
@@ -1888,7 +1883,7 @@ async function showChannelPromos(ctx,channel) {
   }).join("\n\n");
   buttons.push([Markup.button.callback("↩️ Promo Manager","promo_back")]);
   await ctx.answerCbQuery();
-  return ctx.reply(`📋 <b>ACTIVE PROMOS</b>\nChannel: ${contestHtml(channel.channel_name)}\n\n${body}`,{parse_mode:"HTML",...Markup.inlineKeyboard(buttons)});
+  return ctx.reply(`📋 <b>ACTIVE PROMOS</b>\n\n${body}`,{parse_mode:"HTML",...Markup.inlineKeyboard(buttons)});
 }
 async function createChannelPromo(ctx,session) {
   const promoCode="ZYL"+crypto.randomBytes(4).toString("hex").toUpperCase();
@@ -1980,7 +1975,7 @@ bot.action("promo_back",async ctx=>{
   if(!s?.channel) return ctx.answerCbQuery("Channel session expire ho gaya.",{show_alert:true});
   await ctx.answerCbQuery();
   setSession(ctx,{action:"active_channel",channel:s.channel,admin:true});
-  return ctx.reply(`🛡️ ADMIN PANEL\n\nChannel: ${s.channel.channel_name}`,channelAdminKeyboard());
+  return ctx.reply(`🛡️ ADMIN PANEL`,channelAdminKeyboard());
 });
 bot.action(/^promo_mode:(timer|scheduled)$/,async ctx=>{
   const s=getSession(ctx);
@@ -2085,13 +2080,17 @@ bot.action(/^owner_delete_channel_execute:(\d+)$/, async ctx => {
 });
 
 bot.action(/^owner_users:(\d+)$/, async ctx => {
-  if (!(await ownerOnlyCallback(ctx))) return;
+  if (!isOwner(ctx) && !(await isChannelPaymentAdmin(ctx.from.id).catch(() => false))) {
+    return ctx.answerCbQuery("Admin only", { show_alert: true });
+  }
   await ctx.answerCbQuery();
   try { return await showOwnerUsers(ctx, Number(ctx.match[1])); }
   catch (e) { console.error("Owner users:", e); return ctx.reply("User list load nahi hui. SQL migration check karein.", ownerKeyboard()); }
 });
 bot.action(/^owner_user:(\d+)$/, async ctx => {
-  if (!(await ownerOnlyCallback(ctx))) return;
+  if (!isOwner(ctx) && !(await isChannelPaymentAdmin(ctx.from.id).catch(() => false))) {
+    return ctx.answerCbQuery("Admin only", { show_alert: true });
+  }
   await ctx.answerCbQuery();
   try { return await showOwnerUserDetail(ctx, ctx.match[1]); }
   catch (e) { console.error("Owner user detail:", e); return ctx.reply("User details load nahi hui.", ownerKeyboard()); }
@@ -3249,7 +3248,6 @@ async function startCreateBetWizard(ctx, channel, isUserPlaced = false) {
   });
   return ctx.reply(
     `${isUserPlaced ? '🎲 <b>PLACE YOUR BET</b>' : '🎮 <b>CREATE BET GAMES</b>'}\n\n` +
-    `📢 Channel: ${contestHtml(channel.channel_name)}\n\n` +
     `Kaunsa game create karna hai? Select karein:`,
     {
       parse_mode: 'HTML',
@@ -5021,7 +5019,7 @@ bot.on("text", async ctx => {
 
       if (key === "Admin Panel" && active?.channel) {
         return ctx.reply(
-          `🛡️ ADMIN PANEL\n\nChannel: ${active.channel.channel_name}`,
+          `🛡️ ADMIN PANEL`,
           channelAdminKeyboard()
         );
       }
@@ -5074,7 +5072,7 @@ bot.on("text", async ctx => {
         );
       }
 
-      if (key === "Manage Global Admins" || key === "Manage Channel Admins") {
+      if (key === "Manage Admins" || key === "Manage Global Admins" || key === "Manage Channel Admins") {
         const channels = await loadOwnerChannels();
 
         if (!channels.length) {
@@ -5112,10 +5110,10 @@ bot.on("text", async ctx => {
       if (key === "Delete Data") return showOwnerDeleteData(ctx);
       if (key === "Send Winning ₹") {
         const channels = await loadOwnerChannels().catch(() => []);
-        const defaultChannel = channels[0] || { id: 0, channel_name: "Global Wallet" };
+        const defaultChannel = channels[0] || { id: 0, channel_name: "Wallet" };
         setSession(ctx, { action: "owner_give_win_user", channel: defaultChannel });
         return ctx.reply(
-          `🟢 <b>SEND WINNING ₹ (GLOBAL WALLET)</b>\n\n` +
+          `🟢 <b>SEND WINNING ₹</b>\n\n` +
           `Jis user ko 🟢 Winning ₹ bhejna hai uska <b>Telegram numeric ID</b> bhejein:\n\n` +
           `Cancel: /cancel`,
           { parse_mode: 'HTML' }
@@ -5139,7 +5137,7 @@ bot.on("text", async ctx => {
     if (active?.admin) {
       if (key === "Admin Panel") {
         return ctx.reply(
-          `🛡️ ADMIN PANEL\n\nChannel: ${active.channel.channel_name}`,
+          `🛡️ ADMIN PANEL`,
           channelAdminKeyboard()
         );
       }
@@ -5156,8 +5154,8 @@ bot.on("text", async ctx => {
       }
 
       if (key === "Announcement") {
-        setSession(ctx, { action: "announcement_manager", channel: active.channel, admin: true });
-        return startAnnouncement(ctx, active.channel);
+        setSession(ctx, { action: "announcement_manager", channel: null, admin: true });
+        return startAnnouncement(ctx, null);
       }
       if (key === "Contest Manager") return showContestManager(ctx, active.channel);
       if (key === "Manage Scanners") {
@@ -5174,7 +5172,7 @@ bot.on("text", async ctx => {
 
       if (key === "Channel Reports") return showChannelContestReport(ctx, active.channel);
       if (key === "User Management") {
-        return ctx.reply("ℹ️ User Management module abhi enabled nahi hai.");
+        return showOwnerUsers(ctx, 0);
       }
     }
 
