@@ -44,7 +44,7 @@ if (!BOT_TOKEN || !APP_URL || !SUPABASE_URL || !SUPABASE_SECRET_KEY) {
 const WEBHOOK_SECRET = crypto.createHash("sha256").update(BOT_TOKEN).digest("hex");
 // Avoid stale keep-alive sockets to Telegram API. This helps prevent
 // intermittent ECONNRESET / "socket hang up" errors on sendPhoto requests.
-const telegramHttpsAgent = new https.Agent({ keepAlive: false });
+const telegramHttpsAgent = new https.Agent({ keepAlive: true, family: 4, timeout: 30000 });
 const bot = new Telegraf(BOT_TOKEN, {
   telegram: { agent: telegramHttpsAgent }
 });
@@ -3225,7 +3225,7 @@ async function startWithdrawFlow(ctx, channel) {
   return ctx.reply(
     `💸 <b>WITHDRAW WINNINGS</b>\n\n` +
     `🟢 <b>Withdrawable Balance:</b> ₹${bal.winning.toFixed(2)}\n` +
-    `📌 <i>Minimum Withdrawal: ₹20.00</i>\n\n` +
+    `📌 <i>Minimum Withdrawal: ₹20.00 | Withdrawal Tax: 20%</i>\n\n` +
     `Payout method select karein:`,
     {
       parse_mode: 'HTML',
@@ -3258,7 +3258,7 @@ bot.action(/^bet_game_type:(arrow|ludo)$/, async ctx => {
       `🎮 Game: <b>${gameType === 'arrow' ? '🎯 Arrow Bet (2 Players)' : '🎲 Ludo Bet (6 Players)'}</b>\n` +
       `💵 Your Total Wallet: <b>₹${bal.total.toFixed(2)}</b> (🟡 ₹${bal.deposit.toFixed(2)} + 🟢 ₹${bal.winning.toFixed(2)})\n\n` +
       `Har player ke liye Entry Fee (₹) kitni rakhni hai? Amount bhejein (aapke wallet se bhi itna hi katega).\n` +
-      `<i>🏆 Winner Prize automatic set hoga: (Entry Fee × 2) - 20% commission</i>`,
+      `<i>🏆 Winner Prize automatic set hoga: 2× Entry Fee (0% game tax)</i>`,
       { parse_mode: 'HTML' }
     );
   }
@@ -4020,8 +4020,8 @@ bot.on("text", async ctx => {
         if (bal.total < fee) {
           return ctx.reply(`❌ Aapka total wallet balance ₹${bal.total.toFixed(2)} hai, jo ₹${fee.toFixed(2)} entry fee se kam hai. Kam amount bhejein ya pehle deposit karein.`);
         }
-        // User Place Bet: auto-calculate winner prize = (entryFee * 2) minus 20% = entryFee * 1.6
-        const autoPrize = Math.round(fee * 2 * 0.8 * 100) / 100;
+        // User Place Bet: auto-calculate winner prize = entryFee * 2 (no commission in game)
+        const autoPrize = Math.round(fee * 2 * 100) / 100;
         const channel = session.channel;
         const deduction = await deductDualWalletForEntry(
           uid,
@@ -4076,7 +4076,7 @@ bot.on("text", async ctx => {
           `📢 Channel: ${contestHtml(channel.channel_name)}\n` +
           `🎮 Game: ${session.gameType === 'arrow' ? '🎯 Arrow 1v1 (2 Players)' : '🎲 Ludo (6 Players)'}\n` +
           `💵 Entry Fee: ₹${fee.toFixed(2)}\n` +
-          `🏆 Winner Prize: ₹${autoPrize.toFixed(2)} <i>(Auto: 2× Entry - 20%)</i>\n` +
+          `🏆 Winner Prize: ₹${autoPrize.toFixed(2)} <i>(Auto: 2× Entry)</i>\n` +
           `🏷️ Aapki Side: 🔴 RED (Auto-Joined)`,
           {
             parse_mode: 'HTML',
@@ -4209,6 +4209,9 @@ bot.on("text", async ctx => {
         }]
       });
 
+      const taxAmount = Math.round(amount * 0.20 * 100) / 100;
+      const netPayout = Math.round((amount - taxAmount) * 100) / 100;
+
       const displayName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'User';
       const wRows = await supabaseTable('zyntra_withdraw_requests', {
         method: 'POST',
@@ -4220,7 +4223,7 @@ bot.on("text", async ctx => {
           display_name: displayName,
           method: session.method,
           payout_details: session.payoutDetails,
-          amount,
+          amount: netPayout,
           status: 'pending'
         }]
       });
@@ -4236,7 +4239,9 @@ bot.on("text", async ctx => {
         `💸 <b>NEW WITHDRAWAL REQUEST #${req.id}</b>\n\n` +
         `📢 Channel: ${contestHtml(session.channel.channel_name)}\n` +
         `👤 User: ${contestHtml(displayName)} (<code>${uid}</code>)\n` +
-        `💰 Amount: <b>₹${amount.toFixed(2)}</b> (🟢 Winning Wallet)\n` +
+        `💰 Requested: <b>₹${amount.toFixed(2)}</b> (🟢 Winning Wallet)\n` +
+        `📉 Tax (20%): <b>-₹${taxAmount.toFixed(2)}</b>\n` +
+        `✅ <b>Final Payout: ₹${netPayout.toFixed(2)}</b>\n` +
         `💳 Method: <b>${session.methodLabel}</b>\n` +
         `📩 Details: <code>${contestHtml(session.payoutDetails)}</code>`;
 
@@ -4256,7 +4261,9 @@ bot.on("text", async ctx => {
       return ctx.reply(
         `✅ <b>Withdrawal Request Submit Ho Gayi!</b>\n\n` +
         `🆔 Request ID: #${req.id}\n` +
-        `💰 Amount: <b>₹${amount.toFixed(2)}</b>\n` +
+        `💰 Requested: <b>₹${amount.toFixed(2)}</b>\n` +
+        `📉 Tax (20%): <b>-₹${taxAmount.toFixed(2)}</b>\n` +
+        `✅ <b>You Will Receive: ₹${netPayout.toFixed(2)}</b>\n` +
         `💳 Method: ${session.methodLabel}\n` +
         `📩 Details: <code>${contestHtml(session.payoutDetails)}</code>\n\n` +
         `Admin verify karke aapke account/gift card par payout bhej dega.`,
@@ -5300,18 +5307,27 @@ const server = app.listen(PORT, async () => {
       throw new Error(`Username mismatch: @${botInfo.username}`);
     }
 
-    await bot.telegram.setWebhook(
-      `${APP_URL}/telegram/webhook`,
-      {
-        secret_token: WEBHOOK_SECRET,
-        allowed_updates: [
-          "message",
-          "callback_query",
-          "chat_member",
-          "my_chat_member"
-        ]
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      try {
+        await bot.telegram.setWebhook(
+          `${APP_URL}/telegram/webhook`,
+          {
+            secret_token: WEBHOOK_SECRET,
+            allowed_updates: [
+              "message",
+              "callback_query",
+              "chat_member",
+              "my_chat_member"
+            ]
+          }
+        );
+        break;
+      } catch (err) {
+        if (attempt === 5) throw err;
+        console.warn(`setWebhook() retry ${attempt}/5 failed (${err.code || err.message}), retrying in 3s...`);
+        await new Promise(r => setTimeout(r, 3000));
       }
-    );
+    }
 
     console.log(`Webhook active: @${botInfo.username}`);
     await processDueAnnouncementDeletions();
