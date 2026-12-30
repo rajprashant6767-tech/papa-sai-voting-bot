@@ -192,12 +192,11 @@ app.post("/api/verify-device", async (req, res) => {
     const ipHash = hashDeviceValue(getClientIp(req));
     const deviceHash = hashDeviceValue(deviceHashRaw);
 
-    // Check if this device_hash is already registered to a DIFFERENT Telegram user
+    // 1. Check if this device_hash is already registered to a DIFFERENT Telegram user
     const existingDevice = await supabaseTable(
       `zyntra_device_verifications?select=telegram_id&device_hash=eq.${encodeURIComponent(deviceHash)}&limit=1`
     ).catch(() => []);
     if (existingDevice && existingDevice.length > 0 && String(existingDevice[0].telegram_id) !== telegramId) {
-      // Mark any pending referral for this user as rejected (duplicate device)
       await supabaseTable(
         `zyntra_referrals?referred_id=eq.${encodeURIComponent(telegramId)}&status=eq.pending`,
         { method: "PATCH", body: { status: "rejected_fake_device", device_hash: deviceHash, ip_hash: ipHash, device_verified: false } }
@@ -205,6 +204,21 @@ app.post("/api/verify-device", async (req, res) => {
       return res.status(403).json({
         ok: false,
         message: "Ye device pehle se kisi aur account se verified hai. Duplicate / fake refer allowed nahi hai."
+      });
+    }
+
+    // 2. Check if this IP address is already registered to a DIFFERENT Telegram user (same network/device block)
+    const existingIp = await supabaseTable(
+      `zyntra_device_verifications?select=telegram_id&ip_hash=eq.${encodeURIComponent(ipHash)}&limit=1`
+    ).catch(() => []);
+    if (existingIp && existingIp.length > 0 && String(existingIp[0].telegram_id) !== telegramId) {
+      await supabaseTable(
+        `zyntra_referrals?referred_id=eq.${encodeURIComponent(telegramId)}&status=eq.pending`,
+        { method: "PATCH", body: { status: "rejected_fake_device", device_hash: deviceHash, ip_hash: ipHash, device_verified: false } }
+      ).catch(() => {});
+      return res.status(403).json({
+        ok: false,
+        message: "Same IP / network se multiple accounts verify karna allowed nahi hai."
       });
     }
 
@@ -2218,7 +2232,16 @@ async function registerReferralInvite(ctx, referrerIdRaw) {
       return; // Already referred earlier — no duplicate/fake refers
     }
 
-    // Check if invited user is an OLD user who already deposited ₹5+ before
+    // 1. Block ALL existing bot users (even if they never deposited before)
+    const existingBotUser = await supabaseTable(
+      `zyntra_bot_users?select=telegram_id&telegram_id=eq.${encodeURIComponent(invitedId)}&limit=1`
+    ).catch(() => []);
+    if (existingBotUser && existingBotUser.length > 0) {
+      await ctx.reply('⚠️ Aap pehle se is bot ke registered user hain. Sirf naye users hi referral link se join kar sakte hain.');
+      return;
+    }
+
+    // 2. Check if invited user is an OLD user who already deposited before
     const priorDeposits = await supabaseTable(
       `zyntra_deposit_requests?select=id&telegram_id=eq.${encodeURIComponent(invitedId)}&status=eq.approved&limit=1`
     ).catch(() => []);
