@@ -206,7 +206,7 @@ async function showOwnerUsers(ctx, page = 0) {
     supabaseCount("zyntra_bot_users")
   ]);
   const rows = (users || []).map(u => [Markup.button.callback(
-    `${u.display_name || u.username || u.telegram_id} · ${u.telegram_id}`.slice(0, 60),
+    safeSlice(`${u.display_name || u.username || u.telegram_id} · ${u.telegram_id}`, 60),
     `owner_user:${u.telegram_id}`
   )]);
   const nav = [];
@@ -241,7 +241,7 @@ async function showOwnerPayments(ctx, page = 0) {
     supabaseTable(`zyntra_deposit_requests?select=id,telegram_id,username,display_name,channel_name,amount,transaction_id,reviewed_by,reviewed_at,created_at&status=eq.approved&order=reviewed_at.desc.nullslast&limit=${limit}&offset=${offset}`),
     supabaseCount("zyntra_deposit_requests", "status=eq.approved")
   ]);
-  const buttons = (rows || []).map(r => [Markup.button.callback(`₹${Number(r.amount).toFixed(2)} · ${r.display_name || r.telegram_id} · #${r.id}`.slice(0, 60), `owner_payment:${r.id}`)]);
+  const buttons = (rows || []).map(r => [Markup.button.callback(safeSlice(`₹${Number(r.amount).toFixed(2)} · ${r.display_name || r.telegram_id} · #${r.id}`, 60), `owner_payment:${r.id}`)]);
   const nav = [];
   if (page > 0) nav.push(Markup.button.callback("⬅️ Previous", `owner_payments:${page - 1}`));
   if (offset + limit < total) nav.push(Markup.button.callback("Next ➡️", `owner_payments:${page + 1}`));
@@ -264,20 +264,20 @@ async function showOwnerBroadcasts(ctx, page = 0) {
     supabaseTable(`zyntra_announcements?select=id,scope,channel_name,message_text,created_at,created_by&order=created_at.desc&limit=${limit}&offset=${offset}`),
     supabaseCount("zyntra_announcements")
   ]);
-  const buttons = (rows || []).map(r => [Markup.button.callback(`#${r.id} · ${(r.message_text || "").replace(/\s+/g, " ").slice(0, 42)}`, `owner_broadcast:${r.id}`)]);
+  const buttons = (rows || []).map(r => [Markup.button.callback(`#${r.id} · ${safeSlice((r.message_text || "").replace(/\s+/g, " "), 42)}`, `owner_broadcast:${r.id}`)]);
   const nav = [];
   if (page > 0) nav.push(Markup.button.callback("⬅️ Previous", `owner_broadcasts:${page - 1}`));
   if (offset + limit < total) nav.push(Markup.button.callback("Next ➡️", `owner_broadcasts:${page + 1}`));
   if (nav.length) buttons.push(nav);
   buttons.push([Markup.button.callback("↻ Refresh", `owner_broadcasts:${page}`)]);
-  return ctx.reply(`📜 BROADCAST HISTORY\nTotal posts: ${total}\nPage: ${page + 1}\n\n${(rows || []).map(r => `#${r.id} · ${r.scope === "global" ? "GLOBAL" : r.channel_name || "CHANNEL"} · ${formatDate(r.created_at)}\n${String(r.message_text || "").replace(/\s+/g, " ").slice(0, 110)}`).join("\n\n") || "No broadcast history."}`, Markup.inlineKeyboard(buttons));
+  return ctx.reply(`📜 BROADCAST HISTORY\nTotal posts: ${total}\nPage: ${page + 1}\n\n${(rows || []).map(r => `#${r.id} · ${r.scope === "global" ? "GLOBAL" : r.channel_name || "CHANNEL"} · ${formatDate(r.created_at)}\n${safeSlice(String(r.message_text || "").replace(/\s+/g, " "), 110)}`).join("\n\n") || "No broadcast history."}`, Markup.inlineKeyboard(buttons));
 }
 
 async function showOwnerBroadcastDetail(ctx, id) {
   const rows = await supabaseTable(`zyntra_announcements?select=id,scope,channel_name,message_text,created_at,created_by,auto_delete_at& id=eq.${id}&limit=1`.replace("& ", "&"));
   const r = rows?.[0];
   if (!r) return ctx.reply("Broadcast record nahi mila.", ownerKeyboard());
-  return ctx.reply(`📢 BROADCAST #${r.id}\n\nType: ${r.scope}\nChannel: ${r.channel_name || "All users"}\nCreated: ${formatDate(r.created_at)}\nCreated by: ${r.created_by}\nAuto delete: ${formatDate(r.auto_delete_at)}\n\n${String(r.message_text || "").slice(0, 2500)}`, Markup.inlineKeyboard([[Markup.button.callback("⬅️ Back to History", "owner_broadcasts:0")]]));
+  return ctx.reply(`📢 BROADCAST #${r.id}\n\nType: ${r.scope}\nChannel: ${r.channel_name || "All users"}\nCreated: ${formatDate(r.created_at)}\nCreated by: ${r.created_by}\nAuto delete: ${formatDate(r.auto_delete_at)}\n\n${safeSlice(String(r.message_text || ""), 2500)}`, Markup.inlineKeyboard([[Markup.button.callback("⬅️ Back to History", "owner_broadcasts:0")]]));
 }
 
 async function showOwnerActivityLogs(ctx, page = 0) {
@@ -328,7 +328,7 @@ async function showOwnerDeleteChannelList(ctx) {
   const channels = await loadOwnerChannels();
   if (!channels.length) return ctx.reply("Koi connected channel nahi mila.", ownerKeyboard());
   return ctx.reply("Jis channel ka data clear karna hai use select karein:", Markup.inlineKeyboard([
-    ...channels.map(c => [Markup.button.callback(`📢 ${String(c.channel_name).slice(0, 45)}`, `owner_delete_channel_confirm:${c.id}`)]),
+    ...channels.map(c => [Markup.button.callback(`📢 ${safeSlice(String(c.channel_name), 45)}`, `owner_delete_channel_confirm:${c.id}`)]),
     [Markup.button.callback("↩️ Back", "owner_delete_menu")]
   ]));
 }
@@ -390,6 +390,8 @@ const isOwner = ctx => String(ctx.from?.id) === OWNER_ID;
 
 const cleanButton = v =>
   String(v || "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+
+const safeSlice = (v, max) => Array.from(String(v ?? "")).slice(0, max).join("");
 
 const setSession = (ctx, data) => {
   const uid = String(ctx.from.id);
@@ -1100,7 +1102,7 @@ async function listManagedAnnouncements(ctx, mode, channel = null) {
   const rows = await supabaseTable(`zyntra_announcements?select=id,message_text,created_at,reaction_emojis&${filter}&order=created_at.desc&limit=30`);
   if (!rows?.length) return ctx.reply("Abhi koi announcement post nahi hai.", announcementManagerKeyboard());
   const buttons = rows.map(a => {
-    const preview = String(a.message_text || "").replace(/\s+/g, " ").slice(0, 38);
+    const preview = safeSlice(String(a.message_text || "").replace(/\s+/g, " "), 38);
     return [Markup.button.callback(`#${a.id} · ${preview || "Post"}`, `ann_pick:${mode}:${a.id}`)];
   });
   buttons.push([Markup.button.callback("⬅️ Back", "ann_manage:back")]);
@@ -1707,7 +1709,7 @@ async function showPaidVoteParticipants(ctx, channel) {
   if (!member.ok) return ctx.reply('Paid votes ke liye pehle contest channel join karein.', member.channel ? channelJoinKeyboard([member.channel]) : undefined);
   const participants = await supabaseTable(`zyntra_contest_participants?select=id,participant_name&contest_id=eq.${Number(contest.id)}&is_active=eq.true&order=registered_at.asc&limit=50`);
   if (!participants?.length) return ctx.reply('Abhi koi participant registered nahi hai.');
-  const rows = participants.map(p => [Markup.button.callback(`🗳️ ${String(p.participant_name).slice(0,45)}`, `paid_vote_participant:${contest.id}:${p.id}`)]);
+  const rows = participants.map(p => [Markup.button.callback(`🗳️ ${safeSlice(String(p.participant_name), 45)}`, `paid_vote_participant:${contest.id}:${p.id}`)]);
   return ctx.reply(`🗳️ PAID ADD VOTES\n\nContest: ${contest.title}\nRate: ₹1 = ${formatContestVotes(rate)} vote(s)\n\nJis participant ko votes dene hain use select karein:`, Markup.inlineKeyboard(rows));
 }
 async function showWalletBalance(ctx, channel) {
