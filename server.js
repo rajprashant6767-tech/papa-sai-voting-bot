@@ -59,6 +59,33 @@ bot.use(async (ctx, next) => {
   const hasUserUpdate = Boolean(ctx.from && (ctx.message || ctx.callbackQuery));
   if (!hasUserUpdate) return next();
 
+  // Compulsory join check for all Owner-added channels (non-owner users)
+  if (!isOwner(ctx) && ctx.callbackQuery?.data !== "check_membership") {
+    const textMsg = ctx.message?.text?.trim() || "";
+    const isStartCmd = textMsg.startsWith("/start");
+    if (!isStartCmd) {
+      try {
+        const allCh = await getActiveChannels();
+        if (allCh && allCh.length > 0) {
+          const joinedCh = await getJoinedChannels(ctx, allCh);
+          const joinedIds = new Set(joinedCh.map(c => String(c.id)));
+          const missing = allCh.filter(c => !joinedIds.has(String(c.id)));
+          if (missing.length > 0) {
+            if (ctx.callbackQuery) {
+              await ctx.answerCbQuery("Pehle sabhi compulsory channels join karein!", { show_alert: true }).catch(() => {});
+            }
+            return ctx.reply(
+              `⚠️ Bot use karne ke liye sabhi **${allCh.length}** channel(s) join karna compulsory hai.\n\nNeeche diye gaye channel(s) join karein, phir ‘✅ I Joined — Check Again’ dabayein.`,
+              { parse_mode: "Markdown", ...channelJoinKeyboard(missing) }
+            );
+          }
+        }
+      } catch (e) {
+        console.warn("Compulsory join check skipped:", e?.message || e);
+      }
+    }
+  }
+
   if (ownerSettingsCache.maintenance_mode && !isOwner(ctx)) {
     if (ctx.callbackQuery) {
       return ctx.answerCbQuery(
@@ -541,10 +568,14 @@ async function showUserChannelPicker(ctx, channels, joined = []) {
     );
   }
 
-  if (!joined.length) {
+  // Compulsory join: User must join ALL active channels added via Owner Panel
+  const joinedIds = new Set(joined.map(c => String(c.id)));
+  const missingChannels = channels.filter(c => !joinedIds.has(String(c.id)));
+
+  if (missingChannels.length > 0) {
     return ctx.reply(
-      `👋 ZYNTRA BOT mein swagat hai!\n\nApp use karne ke liye pehle neeche diye gaye channel(s) join karein. Join karne ke baad ‘I Joined — Check Again’ dabayein.`,
-      channelJoinKeyboard(channels)
+      `👋 ZYNTRA BOT mein swagat hai!\n\nBot use karne ke liye neeche diye gaye **sabhi ${missingChannels.length} channel(s)** join karna compulsory hai. Join karne ke baad ‘✅ I Joined — Check Again’ dabayein.`,
+      { parse_mode: "Markdown", ...channelJoinKeyboard(missingChannels) }
     );
   }
 
@@ -1611,9 +1642,10 @@ async function createDepositRequest(ctx, session, photo) {
 }
 
 
-async function getUserDualBalances(telegramId, channelId) {
+async function getUserDualBalances(telegramId, _channelId = null) {
+  // Global wallet across all channels (no channel filter)
   const rows = await supabaseTable(
-    `zyntra_wallet_ledger?select=amount,wallet_type&telegram_id=eq.${encodeURIComponent(telegramId)}&channel_id=eq.${Number(channelId)}`
+    `zyntra_wallet_ledger?select=amount,wallet_type&telegram_id=eq.${encodeURIComponent(telegramId)}`
   );
   let deposit = 0;
   let winning = 0;
@@ -1712,12 +1744,11 @@ async function showPaidVoteParticipants(ctx, channel) {
   const rows = participants.map(p => [Markup.button.callback(`🗳️ ${safeSlice(String(p.participant_name), 45)}`, `paid_vote_participant:${contest.id}:${p.id}`)]);
   return ctx.reply(`🗳️ PAID ADD VOTES\n\nContest: ${contest.title}\nRate: ₹1 = ${formatContestVotes(rate)} vote(s)\n\nJis participant ko votes dene hain use select karein:`, Markup.inlineKeyboard(rows));
 }
-async function showWalletBalance(ctx, channel) {
-  if (!channel?.id) return ctx.reply("Pehle channel select karein.");
-  const bal = await getUserDualBalances(ctx.from.id, channel.id);
+async function showWalletBalance(ctx, _channel = null) {
+  const bal = await getUserDualBalances(ctx.from.id);
   return ctx.reply(
-    `💰 <b>WALLET BALANCE</b>\n` +
-    `📢 <b>Channel:</b> ${contestHtml(channel.channel_name)}\n\n` +
+    `💰 <b>GLOBAL WALLET BALANCE</b>\n` +
+    `<i>(Ye balance sabhi channels mein common hai)</i>\n\n` +
     `🟡 <b>Deposit Wallet:</b> ₹${bal.deposit.toFixed(2)}\n` +
     `<i>(Used for Paid Votes & Joining Bets)</i>\n\n` +
     `🟢 <b>Winning Wallet:</b> ₹${bal.winning.toFixed(2)}\n` +
@@ -1738,21 +1769,19 @@ function walletHistoryMenuKeyboard(channelId) {
 }
 
 async function showWalletHistory(ctx, channel) {
-  if (!channel?.id) return ctx.reply("Pehle channel select karein.");
+  const cid = channel?.id || 0;
   return ctx.reply(
-    `📜 <b>WALLET HISTORY</b>\n` +
-    `📢 <b>Channel:</b> ${contestHtml(channel.channel_name)}\n\n` +
+    `📜 <b>GLOBAL WALLET HISTORY</b>\n` +
+    `<i>(Sabhi channels ke transactions ek jagah)</i>\n\n` +
     `Kis category ki history dekhni hai? Neeche se select karein:`,
-    { parse_mode: 'HTML', ...walletHistoryMenuKeyboard(channel.id) }
+    { parse_mode: 'HTML', ...walletHistoryMenuKeyboard(cid) }
   );
 }
 
 async function showWalletHistoryCategory(ctx, channelId, category) {
-  const channel = await refreshChannel(channelId);
-  if (!channel) return ctx.answerCbQuery("Channel nahi mila.", { show_alert: true });
-
+  const cid = Number(channelId) || 0;
   const rows = await supabaseTable(
-    `zyntra_wallet_ledger?select=created_at,entry_type,amount,note,wallet_type&telegram_id=eq.${ctx.from.id}&channel_id=eq.${Number(channel.id)}&order=created_at.desc&limit=100`
+    `zyntra_wallet_ledger?select=created_at,entry_type,amount,note,wallet_type&telegram_id=eq.${ctx.from.id}&order=created_at.desc&limit=100`
   );
 
   const filtered = (rows || []).filter(r => {
@@ -1793,12 +1822,12 @@ async function showWalletHistoryCategory(ctx, channelId, category) {
 
   const msg =
     `${meta.title} (${filtered.length})\n` +
-    `📢 <b>Channel:</b> ${contestHtml(channel.channel_name)}\n` +
+    `🌐 <b>Global Wallet</b> (All Channels)\n` +
     `━━━━━━━━━━━━━━━━━━\n` +
     `${body}`;
 
   const backMarkup = Markup.inlineKeyboard([
-    [Markup.button.callback("⬅️ Back to Wallet History Menu", `wh_menu:${channel.id}`)]
+    [Markup.button.callback("⬅️ Back to Wallet History Menu", `wh_menu:${cid}`)]
   ]);
 
   await ctx.answerCbQuery();
@@ -3490,14 +3519,13 @@ bot.action(/^wh_cat:(\d+):(deposit|voting|bet|withdraw|refund)$/, async ctx => {
 
 bot.action(/^wh_menu:(\d+)$/, async ctx => {
   try {
-    const channel = await refreshChannel(Number(ctx.match[1]));
-    if (!channel) return ctx.answerCbQuery('Channel nahi mila.', { show_alert: true });
+    const cid = Number(ctx.match[1]) || 0;
     await ctx.answerCbQuery();
     const msg =
-      `📜 <b>WALLET HISTORY</b>\n` +
-      `📢 <b>Channel:</b> ${contestHtml(channel.channel_name)}\n\n` +
+      `📜 <b>GLOBAL WALLET HISTORY</b>\n` +
+      `<i>(Sabhi channels ke transactions ek jagah)</i>\n\n` +
       `Kis category ki history dekhni hai? Neeche se select karein:`;
-    return await ctx.editMessageText(msg, { parse_mode: 'HTML', ...walletHistoryMenuKeyboard(channel.id) });
+    return await ctx.editMessageText(msg, { parse_mode: 'HTML', ...walletHistoryMenuKeyboard(cid) });
   } catch (e) {
     console.error('Wallet history menu:', e);
     return ctx.answerCbQuery('Error occurred.', { show_alert: true });
@@ -5059,13 +5087,14 @@ bot.on("text", async ctx => {
       if (key === "Broadcast History") return showOwnerBroadcasts(ctx, 0);
       if (key === "Delete Data") return showOwnerDeleteData(ctx);
       if (key === "Send Winning ₹") {
-        const channels = await loadOwnerChannels();
-        if (!channels.length) return ctx.reply("Pehle channel add karein.", ownerKeyboard());
+        const channels = await loadOwnerChannels().catch(() => []);
+        const defaultChannel = channels[0] || { id: 0, channel_name: "Global Wallet" };
+        setSession(ctx, { action: "owner_give_win_user", channel: defaultChannel });
         return ctx.reply(
-          "🟢 SEND WINNING ₹\n\nPehle woh channel select karein jiske wallet mein 🟢 Winning ₹ bhejne hain:",
-          Markup.inlineKeyboard(
-            channels.map(c => [Markup.button.callback(`📢 ${c.channel_name}`, `owner_give_win_ch:${c.id}`)])
-          )
+          `🟢 <b>SEND WINNING ₹ (GLOBAL WALLET)</b>\n\n` +
+          `Jis user ko 🟢 Winning ₹ bhejna hai uska <b>Telegram numeric ID</b> bhejein:\n\n` +
+          `Cancel: /cancel`,
+          { parse_mode: 'HTML' }
         );
       }
 
