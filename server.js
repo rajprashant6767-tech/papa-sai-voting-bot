@@ -49,6 +49,7 @@ const bot = new Telegraf(BOT_TOKEN, {
   telegram: { agent: telegramHttpsAgent }
 });
 const sessions = new Map();
+const betBroadcastMessages = new Map(); // gameId -> Array<{ chatId: string, messageId: number }>
 let botInfo = null;
 const ownerSettingsCache = { maintenance_mode: false };
 const BOT_STARTED_AT = Date.now();
@@ -366,7 +367,7 @@ const BUTTONS = {
     manageChannels: "📢 Manage Channels",
     removeChannel: "🗑️ Remove Channel",
     pause: "⏸️ Pause / Resume Channel",
-    channelAdmins: "🛡️ Manage Channel Admins",
+    channelAdmins: "🛡️ Manage Global Admins",
     ownerPanel: "👑 Owner Panel",
     adminPanel: "🛡️ Admin Panel",
     backDashboard: "↩️ Back to Channel Dashboard",
@@ -463,8 +464,7 @@ function userKeyboard() {
     [b.joinLiveBet, b.placeBet],
     [b.balance, b.profile],
     [b.addDeposit, b.withdraw],
-    [b.walletHistory, b.redeemPromo],
-    [b.switchChannel]
+    [b.walletHistory, b.redeemPromo]
   ]).resize();
 }
 
@@ -472,11 +472,10 @@ function channelAdminKeyboard() {
   const b = BUTTONS.admin;
 
   return Markup.keyboard([
-    [b.channel, b.switchChannel],
-    [b.users, b.reports],
+    [b.channel, b.users],
+    [b.reports, b.announcement],
     [b.contests, b.createBetGames],
-    [b.cancelBetGame, b.promos],
-    [b.announcement]
+    [b.cancelBetGame, b.promos]
   ]).resize();
 }
 
@@ -488,8 +487,7 @@ function channelUserDashboardKeyboard(isAdminUser = false, isOwnerUser = false) 
     [b.joinLiveBet, b.placeBet],
     [b.balance, b.profile],
     [b.addDeposit, b.withdraw],
-    [b.walletHistory, b.redeemPromo],
-    [b.switchChannel]
+    [b.walletHistory, b.redeemPromo]
   ];
 
   if (isAdminUser) rows.push(["🛡️ Admin Panel"]);
@@ -579,22 +577,11 @@ async function showUserChannelPicker(ctx, channels, joined = []) {
     );
   }
 
-  setSession(ctx, {
-    action: "user_channel_pick",
-    channels: joined
-  });
-
-  const rows = joined.map((c, i) => [
-    Markup.button.callback(
-      `${i + 1}. ${c.channel_name}${c.is_active ? "" : " ⏸️ Paused"}`,
-      `select_channel:${c.id}`
-    )
-  ]);
-
-  return ctx.reply(
-    "👋 ZYNTRA BOT mein swagat hai!\n\nAap kis channel ka dashboard kholna chahte hain?",
-    Markup.inlineKeyboard(rows)
-  );
+  // All compulsory channels joined — auto-open user dashboard without channel selection
+  const firstChannel = joined[0];
+  const adminChannels = await getAdminChannels(ctx.from.id).catch(() => []);
+  const isAdminUser = Array.isArray(adminChannels) && adminChannels.length > 0;
+  return showChannelDashboard(ctx, firstChannel, isAdminUser);
 }
 
 async function rememberBotUser(ctx) {
@@ -782,8 +769,8 @@ async function showChannelDashboard(ctx, channel, admin = false) {
     : `\n\n⏸️ Channel paused hai.\nReason: ${channel.pause_reason || "Owner ne temporarily pause kiya hai."}`;
 
   return ctx.reply(
-    `📢 ${channel.channel_name}\n\n👤 User Dashboard\n\nChannel select ho gaya hai.${statusLine}`,
-    channelUserDashboardKeyboard(adminUser, ownerUser)
+    `👋 <b>${BOT_NAME}</b> — Dashboard\n\n🌐 <b>Global Wallet</b> active hai (sabhi channels ke liye ek hi wallet).${statusLine}`,
+    { parse_mode: "HTML", ...channelUserDashboardKeyboard(adminUser, ownerUser) }
   );
 }
 
@@ -823,7 +810,7 @@ async function showMainMenu(ctx, forceChannelPick = false) {
         let admin = isOwner(ctx);
         if (!admin) {
           const adminChannels = await getAdminChannels(ctx.from.id);
-          admin = adminChannels.some(c => String(c.id) === String(selected.id));
+          admin = Array.isArray(adminChannels) && adminChannels.length > 0;
           if (!admin) {
             const member = await bot.telegram.getChatMember(selected.channel_id, ctx.from.id).catch(() => null);
             const joined = member && (["creator", "administrator", "member"].includes(member.status) || (member.status === "restricted" && member.is_member));
@@ -1142,10 +1129,8 @@ async function listManagedAnnouncements(ctx, mode, channel = null) {
 
 async function ensureAnnouncementManager(ctx, announcement) {
   if (!announcement) return false;
-  if (isOwner(ctx)) return announcement.scope === "global";
-  const active = getSession(ctx);
-  if (!active?.admin || !active.channel || announcement.scope !== "channel" || Number(announcement.channel_id) !== Number(active.channel.id)) return false;
-  return true;
+  if (isOwner(ctx)) return true;
+  return isChannelPaymentAdmin(ctx.from.id).catch(() => false);
 }
 
 async function showEmojiEditor(ctx, channel = null) {
@@ -1453,10 +1438,10 @@ async function startScannerConfig(ctx) {
   }
   return ctx.reply('🔍 SCANNER CONFIGURATION\n\nChannel select karein. Har channel ka scanner alag save hoga.', Markup.inlineKeyboard(buttons));
 }
-async function isChannelPaymentAdmin(telegramId, channelId) {
+async function isChannelPaymentAdmin(telegramId, _channelId = null) {
   if (String(telegramId) === OWNER_ID) return true;
   const access = await getAdminChannels(String(telegramId)).catch(()=>[]);
-  return access.some(c => String(c.id) === String(channelId));
+  return Array.isArray(access) && access.length > 0;
 }
 async function sendDepositInstructions(ctx, channel, amount) {
   // Accept screenshot uploads while payment instructions and QR are visible.
@@ -2763,23 +2748,50 @@ function betOpenPostMarkup(game) {
   ]);
 }
 
+async function getBetBroadcastTargets(game) {
+  const list = betBroadcastMessages.get(Number(game.id)) || [];
+  if (list.length > 0) return list;
+  if (game.telegram_chat_id && game.telegram_message_id) {
+    return [{ chatId: String(game.telegram_chat_id), messageId: Number(game.telegram_message_id) }];
+  }
+  return [];
+}
+
 async function publishBetGamePost(game) {
-  const channel = await refreshChannel(game.channel_id);
-  if (!channel) throw new Error('BET_CHANNEL_NOT_FOUND');
+  const allChannels = await getActiveChannels();
+  const targets = (allChannels && allChannels.length > 0)
+    ? allChannels
+    : [await refreshChannel(game.channel_id)].filter(Boolean);
+  if (!targets.length) throw new Error('BET_CHANNEL_NOT_FOUND');
+
   const players = await getBetGamePlayers(game.id);
   const text = formatBetOpenPostText(game, players);
-  const msg = await bot.telegram.sendMessage(channel.channel_id, text, {
-    parse_mode: 'HTML',
-    ...betOpenPostMarkup(game)
-  });
-  await supabaseTable(`zyntra_bet_games?id=eq.${Number(game.id)}`, {
-    method: 'PATCH',
-    body: {
-      telegram_chat_id: String(msg.chat.id),
-      telegram_message_id: msg.message_id
+  const markup = betOpenPostMarkup(game);
+
+  const sentList = [];
+  for (const ch of targets) {
+    try {
+      const msg = await bot.telegram.sendMessage(ch.channel_id, text, {
+        parse_mode: 'HTML',
+        ...markup
+      });
+      sentList.push({ chatId: String(msg.chat.id), messageId: msg.message_id });
+    } catch (e) {
+      console.error('Bet broadcast failed for channel:', ch.channel_id, e?.message || e);
     }
-  });
-  return msg;
+  }
+
+  if (sentList.length > 0) {
+    betBroadcastMessages.set(Number(game.id), sentList);
+    await supabaseTable(`zyntra_bet_games?id=eq.${Number(game.id)}`, {
+      method: 'PATCH',
+      body: {
+        telegram_chat_id: sentList[0].chatId,
+        telegram_message_id: sentList[0].messageId
+      }
+    });
+  }
+  return sentList[0] || null;
 }
 
 async function executeLockedBetGame(game, players) {
@@ -2807,14 +2819,17 @@ async function executeLockedBetGame(game, players) {
     `${rollNotice}\n` +
     `━━━━━━━━━━━━━━━━━━`;
 
-  if (game.telegram_chat_id && game.telegram_message_id) {
-    await bot.telegram.editMessageText(
-      game.telegram_chat_id,
-      Number(game.telegram_message_id),
-      undefined,
-      lockedText,
-      { parse_mode: 'HTML' }
-    ).catch(() => {});
+  const lockTargets = await getBetBroadcastTargets(game);
+  if (lockTargets.length > 0) {
+    for (const t of lockTargets) {
+      await bot.telegram.editMessageText(
+        t.chatId,
+        Number(t.messageId),
+        undefined,
+        lockedText,
+        { parse_mode: 'HTML' }
+      ).catch(() => {});
+    }
   } else {
     await bot.telegram.sendMessage(channel.channel_id, lockedText, { parse_mode: 'HTML' }).catch(() => {});
   }
@@ -2886,7 +2901,11 @@ async function executeLockedBetGame(game, players) {
     `💰 <b>Winner ke ${walletLabelText} me ₹${prizeAmount.toFixed(2)} successfully transfer ho chuka hai!</b>\n` +
     `👑 <b>Regards: Bot Management</b>`;
 
-  await bot.telegram.sendMessage(channel.channel_id, resultText, { parse_mode: 'HTML' });
+  const resultChannels = await getActiveChannels().catch(() => [channel]);
+  for (const ch of (resultChannels && resultChannels.length ? resultChannels : [channel])) {
+    await bot.telegram.sendMessage(ch.channel_id, resultText, { parse_mode: 'HTML' }).catch(() => {});
+  }
+  betBroadcastMessages.delete(Number(game.id));
   await bot.telegram.sendMessage(
     winnerPlayer.telegram_id,
     `🎉 <b>CONGRATULATIONS!</b>\n\nAapne <b>${isArrow ? 'Arrow 1v1' : 'Ludo 6-Player'} ${isFreeBet ? 'Free ' : ''}Bet #${game.id}</b> jeet liya hai!\n💰 <b>₹${prizeAmount.toFixed(2)}</b> aapke <b>${walletLabelText}</b> mein credit kar diya gaya hai.`,
@@ -2994,15 +3013,19 @@ async function joinBetGameById(ctx, gameId) {
         body: { status: 'locked' }
       });
       void executeLockedBetGame(game, updatedPlayers).catch(err => console.error('Execute bet game error:', err));
-    } else if (game.telegram_chat_id && game.telegram_message_id) {
+    } else {
       const updatedText = formatBetOpenPostText(game, updatedPlayers);
-      await bot.telegram.editMessageText(
-        game.telegram_chat_id,
-        Number(game.telegram_message_id),
-        undefined,
-        updatedText,
-        { parse_mode: 'HTML', ...betOpenPostMarkup(game) }
-      ).catch(() => {});
+      const markup = betOpenPostMarkup(game);
+      const editTargets = await getBetBroadcastTargets(game);
+      for (const t of editTargets) {
+        await bot.telegram.editMessageText(
+          t.chatId,
+          Number(t.messageId),
+          undefined,
+          updatedText,
+          { parse_mode: 'HTML', ...markup }
+        ).catch(() => {});
+      }
     }
   } catch (e) {
     console.error('Join bet game error:', e?.message || e);
@@ -3058,13 +3081,15 @@ async function refundAndCancelBetGame(game, reasonText, cancelledByLabel = 'Admi
     return { ok: false, alreadyProcessed: true, refundedCount: 0, totalRefunded: 0 };
   }
 
-  // Delete the bet post from the channel
-  if (game.telegram_chat_id && game.telegram_message_id) {
+  // Delete the bet post from ALL channels where it was broadcast
+  const delTargets = await getBetBroadcastTargets(game);
+  for (const t of delTargets) {
     await bot.telegram.deleteMessage(
-      game.telegram_chat_id,
-      Number(game.telegram_message_id)
-    ).catch(err => console.warn('Bet post delete skipped:', game.id, err?.message || err));
+      t.chatId,
+      Number(t.messageId)
+    ).catch(err => console.warn('Bet post delete skipped:', game.id, t.chatId, err?.message || err));
   }
+  betBroadcastMessages.delete(Number(game.id));
 
   const players = await getBetGamePlayers(game.id);
   const fee = Number(game.entry_fee || 0);
@@ -3621,10 +3646,9 @@ bot.action("ann_emoji_remove", async ctx => {
 });
 
 async function canManageAnnouncement(ctx, announcement) {
-  const session = getSession(ctx) || {};
-  return isOwner(ctx)
-    ? announcement?.scope === "global"
-    : Boolean(session.admin && session.channel && announcement?.scope === "channel" && Number(announcement.channel_id) === Number(session.channel.id));
+  if (!announcement) return false;
+  if (isOwner(ctx)) return true;
+  return isChannelPaymentAdmin(ctx.from.id).catch(() => false);
 }
 
 bot.action(/^ann_delete_mode:(permanent|auto):(\d+)$/, async ctx => {
@@ -5050,7 +5074,7 @@ bot.on("text", async ctx => {
         );
       }
 
-      if (key === "Manage Channel Admins") {
+      if (key === "Manage Global Admins" || key === "Manage Channel Admins") {
         const channels = await loadOwnerChannels();
 
         if (!channels.length) {
