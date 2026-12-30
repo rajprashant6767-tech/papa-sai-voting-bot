@@ -27,6 +27,244 @@ app.get("/deposit-qr/:key.png", (req, res) => {
   return res.status(200).send(item.buffer);
 });
 
+// ---------------- MINI APP WEB DEVICE VERIFICATION (ANTI-FAKE REFERRAL) ----------------
+function getClientIp(req) {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) return xff.split(",")[0].trim();
+  return req.socket?.remoteAddress || req.ip || "unknown";
+}
+
+function hashDeviceValue(value) {
+  return crypto.createHash("sha256").update(String(value || "") + ":" + WEBHOOK_SECRET).digest("hex");
+}
+
+app.get("/verify-device", (req, res) => {
+  const uid = String(req.query.uid || "").trim();
+  const ref = String(req.query.ref || "").trim();
+  if (!/^\d{5,20}$/.test(uid)) {
+    return res.status(400).send("Invalid user ID.");
+  }
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Device Verification - ${BOT_NAME}</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      padding: 20px;
+      box-sizing: border-box;
+    }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 16px;
+      padding: 28px 22px;
+      max-width: 380px;
+      width: 100%;
+      text-align: center;
+      box-shadow: 0 20px 40px rgba(0,0,0,0.4);
+    }
+    .icon { font-size: 46px; margin-bottom: 10px; }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    p { font-size: 14px; color: #cbd5e1; line-height: 1.5; margin: 0 0 20px; }
+    button {
+      background: #22c55e;
+      color: #052e16;
+      border: none;
+      border-radius: 10px;
+      padding: 13px 20px;
+      font-size: 15px;
+      font-weight: 700;
+      width: 100%;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .status { margin-top: 16px; font-size: 14px; font-weight: 600; }
+    .ok { color: #4ade80; }
+    .err { color: #f87171; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🛡️</div>
+    <h1>Device Verification</h1>
+    <p>Anti-fake referral security check ke liye neeche button dabayein. Verification complete hone par hi ₹2 referral bonus eligible hoga.</p>
+    <button id="verifyBtn">✅ Verify My Device</button>
+    <div id="status" class="status"></div>
+  </div>
+  <script>
+    const tg = window.Telegram?.WebApp;
+    if (tg) { tg.ready(); tg.expand(); }
+
+    function getCanvasFingerprint() {
+      try {
+        const c = document.createElement("canvas");
+        c.width = 240; c.height = 40;
+        const ctx = c.getContext("2d");
+        ctx.textBaseline = "top";
+        ctx.font = "14px Arial";
+        ctx.fillStyle = "#f60";
+        ctx.fillRect(10, 5, 100, 20);
+        ctx.fillStyle = "#069";
+        ctx.fillText("ZYNTRA_VERIFY_2026", 4, 8);
+        return c.toDataURL();
+      } catch { return "no_canvas"; }
+    }
+
+    async function sha256(str) {
+      const buf = new TextEncoder().encode(str);
+      const hash = await crypto.subtle.digest("SHA-256", buf);
+      return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    document.getElementById("verifyBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("verifyBtn");
+      const statusEl = document.getElementById("status");
+      btn.disabled = true;
+      statusEl.className = "status";
+      statusEl.textContent = "⏳ Device verify ho raha hai...";
+      try {
+        const rawFp = [
+          navigator.userAgent || "",
+          navigator.language || "",
+          navigator.platform || "",
+          screen.width + "x" + screen.height + "x" + screen.colorDepth,
+          Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+          navigator.hardwareConcurrency || "",
+          navigator.deviceMemory || "",
+          getCanvasFingerprint()
+        ].join("|");
+        const deviceHash = await sha256(rawFp);
+
+        const resp = await fetch("/api/verify-device", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            telegram_id: "${uid}",
+            referrer_id: "${ref}",
+            device_hash: deviceHash,
+            user_agent: (navigator.userAgent || "").slice(0, 200)
+          })
+        });
+        const data = await resp.json();
+        if (data.ok) {
+          statusEl.className = "status ok";
+          statusEl.textContent = "✅ " + (data.message || "Device verified! Ab aap bot mein wapas ja sakte hain.");
+          setTimeout(() => { if (tg && tg.close) tg.close(); }, 1800);
+        } else {
+          statusEl.className = "status err";
+          statusEl.textContent = "❌ " + (data.message || "Verification failed.");
+          btn.disabled = false;
+        }
+      } catch (e) {
+        statusEl.className = "status err";
+        statusEl.textContent = "❌ Network error. Dobara try karein.";
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>`;
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  return res.status(200).send(html);
+});
+
+app.post("/api/verify-device", async (req, res) => {
+  try {
+    const telegramId = String(req.body?.telegram_id || "").trim();
+    const deviceHashRaw = String(req.body?.device_hash || "").trim();
+    const userAgent = String(req.body?.user_agent || "").slice(0, 200);
+    if (!/^\d{5,20}$/.test(telegramId) || deviceHashRaw.length < 16) {
+      return res.status(400).json({ ok: false, message: "Invalid verification data." });
+    }
+
+    const ipHash = hashDeviceValue(getClientIp(req));
+    const deviceHash = hashDeviceValue(deviceHashRaw);
+
+    // Check if this device_hash is already registered to a DIFFERENT Telegram user
+    const existingDevice = await supabaseTable(
+      `zyntra_device_verifications?select=telegram_id&device_hash=eq.${encodeURIComponent(deviceHash)}&limit=1`
+    ).catch(() => []);
+    if (existingDevice && existingDevice.length > 0 && String(existingDevice[0].telegram_id) !== telegramId) {
+      // Mark any pending referral for this user as rejected (duplicate device)
+      await supabaseTable(
+        `zyntra_referrals?referred_id=eq.${encodeURIComponent(telegramId)}&status=eq.pending`,
+        { method: "PATCH", body: { status: "rejected_fake_device", device_hash: deviceHash, ip_hash: ipHash, device_verified: false } }
+      ).catch(() => {});
+      return res.status(403).json({
+        ok: false,
+        message: "Ye device pehle se kisi aur account se verified hai. Duplicate / fake refer allowed nahi hai."
+      });
+    }
+
+    // Save or update device verification for this Telegram user
+    await supabaseTable("zyntra_device_verifications?on_conflict=telegram_id", {
+      method: "POST",
+      prefer: "resolution=merge-duplicates,return=minimal",
+      body: [{
+        telegram_id: telegramId,
+        device_hash: deviceHash,
+        ip_hash: ipHash,
+        user_agent: userAgent,
+        verified_at: new Date().toISOString()
+      }]
+    });
+
+    // Update pending referral row with verified device_hash & ip_hash
+    const pendingRows = await supabaseTable(
+      `zyntra_referrals?select=id,referrer_id&referred_id=eq.${encodeURIComponent(telegramId)}&status=eq.pending&limit=1`
+    ).catch(() => []);
+
+    if (pendingRows && pendingRows.length > 0) {
+      const refRow = pendingRows[0];
+      // Check if referrer used the exact same device
+      const referrerDevice = await supabaseTable(
+        `zyntra_device_verifications?select=device_hash&telegram_id=eq.${encodeURIComponent(refRow.referrer_id)}&limit=1`
+      ).catch(() => []);
+
+      if (referrerDevice && referrerDevice.length > 0 && referrerDevice[0].device_hash === deviceHash) {
+        await supabaseTable(
+          `zyntra_referrals?id=eq.${refRow.id}&status=eq.pending`,
+          { method: "PATCH", body: { status: "rejected_fake_device", device_hash: deviceHash, ip_hash: ipHash, device_verified: false } }
+        ).catch(() => {});
+        return res.status(403).json({
+          ok: false,
+          message: "Referrer aur invited user ka device same hai. Self/fake refer blocked!"
+        });
+      }
+
+      await supabaseTable(
+        `zyntra_referrals?id=eq.${refRow.id}&status=eq.pending`,
+        { method: "PATCH", body: { device_hash: deviceHash, ip_hash: ipHash, device_verified: true } }
+      ).catch(() => {});
+    }
+
+    await bot.telegram.sendMessage(
+      telegramId,
+      "✅ <b>Device Verified Successfully!</b>\n\nAb jab aap kam se kam <b>₹5</b> ka first deposit karenge, to aap dono ko 🟡 <b>₹2</b> Referral Bonus mil jayega.",
+      { parse_mode: "HTML" }
+    ).catch(() => {});
+
+    return res.json({ ok: true, message: "Device verified! Ab bot mein wapas jakar ₹5+ deposit karein." });
+  } catch (e) {
+    console.error("Verify device API error:", e?.message || e);
+    return res.status(500).json({ ok: false, message: "Server error. Thodi der baad try karein." });
+  }
+});
+// ---------------- END MINI APP WEB DEVICE VERIFICATION ----------------
+
+
 const PORT = process.env.PORT || 10000;
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const APP_URL = (process.env.APP_URL || "").replace(/\/+$/, "");
@@ -395,7 +633,8 @@ const BUTTONS = {
     withdraw: "💸 Withdraw",
     walletHistory: "📜 Wallet History",
     switchChannel: "🔄 Switch Channel",
-    redeemPromo: "🎟️ Redeem Promo"
+    redeemPromo: "🎟️ Redeem Promo",
+    refer: "🎁 Refer & Earn (₹2)"
   },
 
   admin: {
@@ -463,7 +702,8 @@ function userKeyboard() {
     [b.joinLiveBet, b.placeBet],
     [b.balance, b.profile],
     [b.addDeposit, b.withdraw],
-    [b.walletHistory, b.redeemPromo]
+    [b.walletHistory, b.redeemPromo],
+    [b.refer]
   ]).resize();
 }
 
@@ -486,7 +726,8 @@ function channelUserDashboardKeyboard(isAdminUser = false, isOwnerUser = false) 
     [b.joinLiveBet, b.placeBet],
     [b.balance, b.profile],
     [b.addDeposit, b.withdraw],
-    [b.walletHistory, b.redeemPromo]
+    [b.walletHistory, b.redeemPromo],
+    [b.refer]
   ];
 
   if (isAdminUser) rows.push(["🛡️ Admin Panel"]);
@@ -1937,6 +2178,216 @@ async function redeemChannelPromo(ctx,session,rawCode) {
   return ctx.reply(`🎉 Promo successfully redeemed!\n\nWallet credited: ₹${Number(result.reward_amount).toFixed(2)}\nNew balance: ₹${Number(result.new_balance).toFixed(2)}`);
 }
 /* ---------------- END CHANNEL PROMO REWARDS ---------------- */
+
+// ---------------- REFER & EARN SYSTEM (₹2 🟡 BOTH USERS ON ₹5+ FIRST DEPOSIT) ----------------
+const REFER_REWARD_AMOUNT = 2.00;
+const REFER_MIN_DEPOSIT = 5.00;
+
+async function ensureReferralCode(telegramId) {
+  const uid = String(telegramId);
+  const existing = await supabaseTable(`zyntra_referrals?select=id&referrer_id=eq.${encodeURIComponent(uid)}&limit=1`).catch(() => null);
+  return uid; // Deterministic numeric ID based referral code: ref_<telegram_id>
+}
+
+async function getReferralStats(telegramId) {
+  const uid = String(telegramId);
+  const rows = await supabaseTable(
+    `zyntra_referrals?select=*&referrer_id=eq.${encodeURIComponent(uid)}&order=created_at.desc`
+  ).catch(() => []);
+  const total = (rows || []).length;
+  const rewarded = (rows || []).filter(r => r.status === 'rewarded').length;
+  const pending = (rows || []).filter(r => r.status === 'pending').length;
+  const earned = rewarded * REFER_REWARD_AMOUNT;
+  return { total, rewarded, pending, earned, rows: rows || [] };
+}
+
+async function registerReferralInvite(ctx, referrerIdRaw) {
+  const invitedId = String(ctx.from.id);
+  const referrerId = String(referrerIdRaw || '').trim();
+  if (!/^\d{5,20}$/.test(referrerId)) return;
+  if (invitedId === referrerId) {
+    return ctx.reply('⚠️ Aap apne khud ke referral link se join nahi kar sakte.');
+  }
+
+  try {
+    // Check if invited user already exists in referrals table (one-time lifetime invite)
+    const existingRef = await supabaseTable(
+      `zyntra_referrals?select=id,status&referred_id=eq.${encodeURIComponent(invitedId)}&limit=1`
+    ).catch(() => []);
+    if (existingRef && existingRef.length > 0) {
+      return; // Already referred earlier — no duplicate/fake refers
+    }
+
+    // Check if invited user is an OLD user who already deposited ₹5+ before
+    const priorDeposits = await supabaseTable(
+      `zyntra_deposit_requests?select=id&telegram_id=eq.${encodeURIComponent(invitedId)}&status=eq.approved&limit=1`
+    ).catch(() => []);
+    if (priorDeposits && priorDeposits.length > 0) {
+      return; // Already an existing depositing user
+    }
+
+    // Store pending referral (Reward will be credited ONLY after ₹5+ first deposit approval)
+    await supabaseTable('zyntra_referrals', {
+      method: 'POST',
+      body: [{
+        referrer_id: referrerId,
+        referred_id: invitedId,
+        referred_username: ctx.from.username ? `@${ctx.from.username}` : null,
+        referred_name: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'User',
+        status: 'pending',
+        reward_amount: REFER_REWARD_AMOUNT,
+        min_deposit: REFER_MIN_DEPOSIT
+      }]
+    });
+
+    await bot.telegram.sendMessage(
+      referrerId,
+      `👥 <b>NEW REFERRAL JOINED!</b>\n\n` +
+      `👤 User: <b>${contestHtml([ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'New User')}</b>\n` +
+      `⏳ Status: <b>Pending First Deposit (₹${REFER_MIN_DEPOSIT.toFixed(0)}+)</b>\n\n` +
+      `<i>Jaise hi aapka dost kam se kam ₹${REFER_MIN_DEPOSIT.toFixed(0)} ka first deposit karega, aap dono ko 🟡 ₹${REFER_REWARD_AMOUNT.toFixed(0)} mil jayega!</i>`,
+      { parse_mode: 'HTML' }
+    ).catch(() => {});
+
+    // Send Mini App Web Device Verification button to the invited user
+    const verifyUrl = `${APP_URL}/verify-device?uid=${encodeURIComponent(invitedId)}&ref=${encodeURIComponent(referrerId)}`;
+    await ctx.reply(
+      `🛡️ <b>DEVICE VERIFICATION REQUIRED</b>\n\n` +
+      `Aap ek referral link se join hue hain. Anti-fake security check ke liye apna device verify karein.\n\n` +
+      `<i>Device verify + ₹5 first deposit ke baad aapko aur aapke friend dono ko 🟡 ₹2 bonus milega.</i>`,
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([
+          [Markup.button.webApp('🛡️ Verify Device (Mini App)', verifyUrl)]
+        ])
+      }
+    ).catch(() => {});
+  } catch (e) {
+    console.warn('Referral register skipped:', e?.message || e);
+  }
+}
+
+async function processReferralRewardOnDeposit(referredTelegramId, depositAmount, channelId) {
+  try {
+    const invitedId = String(referredTelegramId);
+    const amount = Number(depositAmount || 0);
+    if (amount < REFER_MIN_DEPOSIT) return false;
+
+    const rows = await supabaseTable(
+      `zyntra_referrals?select=*&referred_id=eq.${encodeURIComponent(invitedId)}&status=eq.pending&limit=1`
+    ).catch(() => []);
+    const ref = rows?.[0];
+    if (!ref) return false;
+
+    // Anti-fake security: check self-referral AND require Mini App device verification
+    if (String(ref.referrer_id) === invitedId) return false;
+    if (!ref.device_verified) {
+      const verifyUrl = `${APP_URL}/verify-device?uid=${encodeURIComponent(invitedId)}&ref=${encodeURIComponent(ref.referrer_id)}`;
+      await bot.telegram.sendMessage(
+        invitedId,
+        `⚠️ <b>Referral Bonus Pending!</b>\n\nAapka ₹${amount.toFixed(2)} deposit approve ho gaya hai, lekin <b>Device Verification</b> baki hai.\nNeeche button se device verify karein:`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([[Markup.button.webApp('🛡️ Verify Device Now', verifyUrl)]])
+        }
+      ).catch(() => {});
+      return false;
+    }
+
+    // Atomically mark referral as rewarded so it can never trigger twice
+    const updated = await supabaseTable(
+      `zyntra_referrals?id=eq.${ref.id}&status=eq.pending`,
+      {
+        method: 'PATCH',
+        body: {
+          status: 'rewarded',
+          deposit_amount: amount,
+          rewarded_at: new Date().toISOString()
+        }
+      }
+    );
+    if (!updated?.length) return false;
+
+    const cid = Number(channelId) || 0;
+    // Credit ₹2 🟡 Deposit Wallet to REFERRER
+    await supabaseTable('zyntra_wallet_ledger', {
+      method: 'POST',
+      body: [{
+        telegram_id: String(ref.referrer_id),
+        channel_id: cid,
+        entry_type: 'referral_bonus',
+        amount: REFER_REWARD_AMOUNT,
+        note: `Referral Bonus (Invited ${invitedId} deposited ₹${amount.toFixed(2)}) (🟡 Deposit)`,
+        wallet_type: 'deposit'
+      }]
+    });
+
+    // Credit ₹2 🟡 Deposit Wallet to REFERRED USER (Invited User)
+    await supabaseTable('zyntra_wallet_ledger', {
+      method: 'POST',
+      body: [{
+        telegram_id: invitedId,
+        channel_id: cid,
+        entry_type: 'referral_bonus',
+        amount: REFER_REWARD_AMOUNT,
+        note: `Welcome Referral Bonus on ₹${amount.toFixed(2)} First Deposit (🟡 Deposit)`,
+        wallet_type: 'deposit'
+      }]
+    });
+
+    await bot.telegram.sendMessage(
+      ref.referrer_id,
+      `🎉 <b>REFERRAL BONUS CREDITED!</b>\n\n` +
+      `Aapke invited dost ne ₹${amount.toFixed(2)} ka first deposit complete kar liya hai!\n` +
+      `🟡 <b>₹${REFER_REWARD_AMOUNT.toFixed(2)}</b> aapke <b>Deposit Wallet</b> mein credit kar diya gaya hai!`,
+      { parse_mode: 'HTML' }
+    ).catch(() => {});
+
+    await bot.telegram.sendMessage(
+      invitedId,
+      `🎁 <b>REFERRAL WELCOME BONUS!</b>\n\n` +
+      `Aapke ₹${amount.toFixed(2)} first deposit par aapko aur aapke friend dono ko 🟡 <b>₹${REFER_REWARD_AMOUNT.toFixed(2)}</b> Deposit Wallet bonus mil gaya hai!`,
+      { parse_mode: 'HTML' }
+    ).catch(() => {});
+
+    return true;
+  } catch (e) {
+    console.error('Referral reward error:', e?.message || e);
+    return false;
+  }
+}
+
+async function showReferMenu(ctx) {
+  const uid = String(ctx.from.id);
+  const referLink = `https://t.me/${BOT_USERNAME}?start=ref_${uid}`;
+  const stats = await getReferralStats(uid);
+
+  const shareText = encodeURIComponent(
+    `🎁 Join ${BOT_NAME} & earn ₹2 bonus on your first ₹5 deposit!\nPlay live Ludo & Arrow battles & win real cash.\n\nJoin now: ${referLink}`
+  );
+
+  const msg =
+    `🎁 <b>REFER & EARN SYSTEM</b>\n\n` +
+    `🔗 <b>Aapka Unique Invite Link:</b>\n` +
+    `<code>${referLink}</code>\n\n` +
+    `📊 <b>Aapke Referral Stats:</b>\n` +
+    `👥 Total Invited: <b>${stats.total}</b>\n` +
+    `✅ Rewarded: <b>${stats.rewarded}</b>\n` +
+    `⏳ Pending Deposit: <b>${stats.pending}</b>\n` +
+    `🟡 Total Earned: <b>₹${stats.earned.toFixed(2)}</b>\n\n` +
+    `🛡️ <b>Security:</b> Anti-fake device & unique user verification active. Duplicate ya self-refer par reward nahi milega.\n\n` +
+    `━━━━━━━━━━━━━━━━━━\n` +
+    `📌 <b>Invited user ₹5 ka deposit karega tabhi dono refer users ko ₹2🟡 milega.</b>`;
+
+  return ctx.reply(msg, {
+    parse_mode: 'HTML',
+    ...Markup.inlineKeyboard([
+      [Markup.button.url('📤 Share Invite Link', `https://t.me/share/url?url=${encodeURIComponent(referLink)}&text=${shareText}`)]
+    ])
+  });
+}
+// ---------------- END REFER & EARN SYSTEM ----------------
+
 
 bot.action(/^scanner_cfg:(\d+)$/, async ctx => {
   if (!isOwner(ctx)) return ctx.answerCbQuery('Owner only',{show_alert:true});
@@ -3565,6 +4016,10 @@ bot.start(async ctx => {
   if (mPaid) return startPaidVoteDirect(ctx, Number(mPaid[1]), Number(mPaid[2]));
   const mBet = payload.match(/^bet_(\d+)$/);
   if (mBet) return joinBetGameById(ctx, Number(mBet[1]));
+  const mRef = payload.match(/^ref_(\d{5,20})$/);
+  if (mRef) {
+    await registerReferralInvite(ctx, mRef[1]);
+  }
   return showMainMenu(ctx);
 });
 bot.command("menu", showMainMenu);
@@ -4577,6 +5032,7 @@ bot.on("text", async ctx => {
       }
       if(session.review_chat_id&&session.review_message_id) await bot.telegram.editMessageReplyMarkup(session.review_chat_id,session.review_message_id,{inline_keyboard:[]}).catch(()=>{});
       await bot.telegram.sendMessage(r.telegram_id,`✅ Aapka ₹${Number(r.amount).toFixed(2)} deposit approve ho gaya aur wallet mein credit kar diya gaya.`);
+      await processReferralRewardOnDeposit(r.telegram_id, Number(r.amount), r.channel_id);
       return ctx.reply('✅ Deposit APPROVED aur wallet credit ho gaya.',isOwner(ctx)?ownerKeyboard():channelAdminKeyboard());
     }
     if(session.action==='deposit_reject_reason') {
@@ -4969,6 +5425,7 @@ bot.on("text", async ctx => {
     return ctx.reply("💳 Kitna amount add karna hai?\n\nAmount enter karein (minimum ₹1).");
   }
   if (key === "Check Balance") return showWalletBalance(ctx, active?.channel);
+  if (key.startsWith("Refer & Earn")) return showReferMenu(ctx);
   if (key === "Wallet History") return showWalletHistory(ctx, active?.channel);
   if (key === "Redeem Promo") {
     if (!active?.channel) return ctx.reply("Pehle channel select karein.");
