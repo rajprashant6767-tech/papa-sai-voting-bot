@@ -313,7 +313,7 @@ bot.use(async (ctx, next) => {
   if (!hasUserUpdate) return next();
 
   // Compulsory join check for all Owner-added channels (non-owner users)
-  if (!isOwner(ctx) && ctx.callbackQuery?.data !== "check_membership") {
+  if (ctx.chat?.type === "private" && !isOwner(ctx) && ctx.callbackQuery?.data !== "check_membership") {
     const textMsg = ctx.message?.text?.trim() || "";
     const isStartCmd = textMsg.startsWith("/start");
     if (!isStartCmd) {
@@ -2651,8 +2651,9 @@ async function getContest(id) {
   const rows = await supabaseTable(`zyntra_contests?select=*&id=eq.${Number(id)}&limit=1`);
   return rows?.[0] || null;
 }
-async function getActiveContest(channelId) {
-  const rows = await supabaseTable(`zyntra_contests?select=*&channel_id=eq.${Number(channelId)}&status=in.(registration_open,voting_open)&limit=1`);
+async function getActiveContest(_channelId = null) {
+  // Global active contest across all channels (no channel_id filter)
+  const rows = await supabaseTable(`zyntra_contests?select=*&status=in.(registration_open,voting_open)&order=created_at.desc&limit=1`);
   return rows?.[0] || null;
 }
 async function getContestPosts(contestId) {
@@ -2941,10 +2942,9 @@ async function startContestWizard(ctx, channel) {
   return ctx.reply('Contest ka title bhejein:');
 }
 async function registerActiveContestForChannel(ctx, channel) {
-  if (!channel) return ctx.reply('Pehle Switch Channel se apna channel select karein.');
-  const contest = await getActiveContest(channel.id);
+  const contest = await getActiveContest(channel?.id);
   if (!contest || !contest.registration_open || !['registration_open','voting_open'].includes(contest.status) || new Date(contest.end_at).getTime() <= Date.now()) {
-    return ctx.reply('🔴 Is channel par abhi registration open nahi hai.');
+    return ctx.reply('🔴 Abhi koi active registration open nahi hai.');
   }
   return registerContestStart(ctx, contest.id);
 }
