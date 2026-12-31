@@ -2693,27 +2693,55 @@ async function contestVotingMarkup(contestId, participantId) {
   ]);
 }
 async function sendContestParticipantPost(contest, participant) {
-  const channel = await refreshChannel(contest.channel_id);
-  if (!channel) throw new Error('CONTEST_CHANNEL_NOT_FOUND');
+  const allChannels = await getActiveChannels().catch(() => []);
+  const targets = (allChannels && allChannels.length > 0)
+    ? allChannels
+    : [await refreshChannel(contest.channel_id)].filter(Boolean);
+  if (!targets.length) throw new Error('CONTEST_CHANNEL_NOT_FOUND');
+
   const counts = await getContestVoteCounts(contest.id);
   const count = counts.get(String(participant.id)) || 0;
-  const text = `🗳️ <b>${contestHtml(participant.participant_name)}</b>\n🆔 <b>Telegram ID:</b> <code>${contestHtml(participant.telegram_id)}</code>\n\n❤️ Votes: <b>${formatContestVotes(count)}</b>\n\n👇 Vote karne ke liye button dabayein.`;
-  const message = await bot.telegram.sendMessage(channel.channel_id, text, { parse_mode:'HTML', ...await contestVotingMarkup(contest.id, participant.id) });
-  await saveContestPost(contest, 'voting', message, participant.id);
-  return message;
+  const markup = await contestVotingMarkup(contest.id, participant.id);
+
+  let lastMsg = null;
+  for (const ch of targets) {
+    try {
+      const link = await contestChannelLink(ch);
+      const text = `🗳️ <b>${contestHtml(participant.participant_name)}</b>\n🆔 <b>Telegram ID:</b> <code>${contestHtml(participant.telegram_id)}</code>\n\n❤️ Votes: <b>${formatContestVotes(count)}</b>\n\n👇 Vote karne ke liye button dabayein.\n\n📢 ${link ? `<a href="${contestHtml(link)}">${contestHtml(ch.channel_name)}</a>` : contestHtml(ch.channel_name)}\n🤖 <a href="${contestBotLink('menu')}">Bot</a>`;
+      const message = await bot.telegram.sendMessage(ch.channel_id, text, { parse_mode:'HTML', ...markup });
+      await saveContestPost(contest, 'voting', message, participant.id);
+      lastMsg = message;
+    } catch (e) {
+      console.error('Contest voting post broadcast failed for channel:', ch.channel_id, e?.message || e);
+    }
+  }
+  return lastMsg;
 }
 async function renderContestRegistrationPost(contest) {
-  const channel = await refreshChannel(contest.channel_id);
-  if (!channel) throw new Error('CONTEST_CHANNEL_NOT_FOUND');
-  const link = await contestChannelLink(channel);
+  const allChannels = await getActiveChannels().catch(() => []);
+  const targets = (allChannels && allChannels.length > 0)
+    ? allChannels
+    : [await refreshChannel(contest.channel_id)].filter(Boolean);
+  if (!targets.length) throw new Error('CONTEST_CHANNEL_NOT_FOUND');
+
   const botLink = contestBotLink(`contest_${contest.id}`);
   const end = new Date(contest.end_at).toLocaleString('en-IN', { timeZone:'Asia/Kolkata', hour12:true, hour:'2-digit', minute:'2-digit', day:'2-digit', month:'2-digit', year:'numeric' });
   const paidRate = Number(contest.paid_vote_rate || 0);
   const paidLine = paidRate > 0 ? `💸 <b>PAID VOTES:</b> ₹1 = ${formatContestVotes(paidRate)} vote(s)` : '💸 <b>PAID VOTES:</b> OFF';
-  const text = `🏆 <b>${contestHtml(contest.title)}</b>\n\n🎁 <b>PRIZE:</b> ${contestHtml(contest.prize_details)}\n🎯 <b>TARGET:</b> ${Number(contest.target_votes)} Votes\n${paidLine}\n⏰ <b>LAST DATE:</b> ${contestHtml(end)}\n\n📝 Register karne ke liye neeche button dabayein. Registration ke baad aapka voting post isi channel par publish hoga.\n\n📢 ${link ? `<a href="${contestHtml(link)}">Contest Channel</a>` : 'Contest channel link unavailable — admin invite permission check karein.'}\n🤖 <a href="${contestBotLink('menu')}">Bot</a>`;
-  const message = await bot.telegram.sendMessage(channel.channel_id, text, { parse_mode:'HTML', ...Markup.inlineKeyboard([[Markup.button.url('📝 Register Now', botLink)]]) });
-  await saveContestPost(contest, 'registration', message);
-  return message;
+
+  let lastMsg = null;
+  for (const ch of targets) {
+    try {
+      const link = await contestChannelLink(ch);
+      const text = `🏆 <b>${contestHtml(contest.title)}</b>\n\n🎁 <b>PRIZE:</b> ${contestHtml(contest.prize_details)}\n🎯 <b>TARGET:</b> ${Number(contest.target_votes)} Votes\n${paidLine}\n⏰ <b>LAST DATE:</b> ${contestHtml(end)}\n\n📝 Register karne ke liye neeche button dabayein. Registration ke baad aapka voting post sabhi channels par publish hoga.\n\n📢 ${link ? `<a href="${contestHtml(link)}">${contestHtml(ch.channel_name)}</a>` : contestHtml(ch.channel_name)}\n🤖 <a href="${contestBotLink('menu')}">Bot</a>`;
+      const message = await bot.telegram.sendMessage(ch.channel_id, text, { parse_mode:'HTML', ...Markup.inlineKeyboard([[Markup.button.url('📝 Register Now', botLink)]]) });
+      await saveContestPost(contest, 'registration', message);
+      lastMsg = message;
+    } catch (e) {
+      console.error('Contest registration broadcast failed for channel:', ch.channel_id, e?.message || e);
+    }
+  }
+  return lastMsg;
 }
 async function updateContestPostCounts(contestId) {
   const counts = await getContestVoteCounts(contestId);
@@ -2810,8 +2838,15 @@ async function publishContestWinner(contest, participant, totalVotes, options = 
     const winnerLines=winners.map((p,i) => `🏆 <b>${i+1}. ${contestHtml(p.participant_name)}</b> — ${rankedPrizes[i]?.rank ? contestHtml(rankedPrizes[i].rank) : `Rank ${i+1}`}\n🎁 Prize: ${contestHtml(rankedPrizes[i]?.prize || contest.prize_details)}\n🗳️ Votes: ${Number(options.counts?.get(String(p.id)) || 0)}`).join('\n\n');
     body = `🏆 <b>CONTEST COMPLETED!</b>\n\n📢 <b>OFFICIAL WINNERS</b>\n\n${winnerLines}\n\n🎯 Winner target: ${Number(contest.target_votes)} votes\n📩 Prize collect karne ke liye DM karein: ${contestHtml(contest.prize_contact_username)}\n\n📢 ${link ? `<a href="${contestHtml(link)}">${contestHtml(channel.channel_name)}</a>` : contestHtml(channel.channel_name)}`;
   }
-  const msg = await bot.telegram.sendMessage(channel.channel_id, body, { parse_mode:'HTML', disable_web_page_preview:true });
-  await saveContestPost(contest, 'winner', msg);
+  const winnerChannels = await getActiveChannels().catch(() => [channel]);
+  for (const ch of (winnerChannels && winnerChannels.length ? winnerChannels : [channel])) {
+    try {
+      const msg = await bot.telegram.sendMessage(ch.channel_id, body, { parse_mode:'HTML', disable_web_page_preview:true });
+      await saveContestPost(contest, 'winner', msg);
+    } catch (e) {
+      console.error('Contest winner broadcast failed for channel:', ch.channel_id, e?.message || e);
+    }
+  }
 }
 async function completeContestAtDeadline(contest) {
   const counts = await getContestVoteCounts(contest.id);
