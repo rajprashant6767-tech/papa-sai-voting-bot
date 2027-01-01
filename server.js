@@ -2895,23 +2895,65 @@ bot.action(/^otool_freelimit:([a-z0-9_]+)$/, async ctx => {
 // ---------------- ZYNTRA AI ASSISTANT ----------------
 const zyntraAiHistory = new Map(); // uid -> [{ role, content }]
 
+const ZYNTRA_AI_SYSTEM_PROMPT = `You are Zyntra AI, a warm, fast, smart AI assistant inside Zyntra Bot on Telegram.
+Formatting rules (VERY IMPORTANT — Telegram HTML safe):
+- Use clean, short, well-structured replies.
+- Use **bold** for headings and key terms.
+- Use clean bullet points (•) instead of long paragraphs.
+- NEVER use Markdown headings like "### " or horizontal rules "---" or raw asterisks for bullets.
+- Mirror the user's language (Hindi in Devanagari, Hinglish in Roman letters, or English).
+- Keep answers direct, helpful, and concise.`;
+
+function formatAiReplyForTelegramHtml(rawText) {
+  let s = String(rawText || "").trim();
+  // Remove markdown horizontal rules like --- or ***
+  s = s.replace(/^\s*[-*_]{3,}\s*$/gm, "");
+  // Convert markdown headings (### Title, ## Title, # Title) to bold lines
+  s = s.replace(/^\s{0,3}#{1,6}\s+(.+)$/gm, "\n<b>$1</b>");
+  // Convert markdown bullets (* item or - item) to clean bullet dot
+  s = s.replace(/^(\s*)[*-]\s+/gm, "$1• ");
+  // Escape HTML special chars first (except we'll handle our own tags carefully)
+  // Better approach: strip our temporary <b></b> markers? No, escape first before converting!
+  let text = String(rawText || "").trim();
+  text = text.replace(/^\s*[-*_]{3,}\s*$/gm, "");
+  text = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  // Convert headings ### Title -> <b>Title</b>
+  text = text.replace(/^\s{0,3}#{1,6}\s+(.+)$/gm, "<b>$1</b>");
+  // Convert **bold** -> <b>bold</b>
+  text = text.replace(/\*\*([^*]+?)\*\*/g, "<b>$1</b>");
+  // Convert *italic* -> <i>italic</i> (avoid matching bullet start)
+  text = text.replace(/(?<!\n|\s)\*([^*\n]+?)\*/g, "<i>$1</i>");
+  text = text.replace(/(^|\s)\*([^*\s][^*\n]*?)\*/g, "$1<i>$2</i>");
+  // Convert `code` -> <code>code</code>
+  text = text.replace(/`([^`\n]+?)`/g, "<code>$1</code>");
+  // Convert markdown bullets * item / - item -> • item
+  text = text.replace(/^(\s*)[*-]\s+/gm, "$1• ");
+  // Clean up excessive blank lines
+  text = text.replace(/\n{3,}/g, "\n\n").trim();
+  return text;
+}
+
 async function askZyntraAi(uid, prompt) {
   const history = zyntraAiHistory.get(uid) || [];
   const messages = [
-    { role: "system", content: "You are Zyntra AI, a smart, helpful, friendly AI assistant inside Zyntra Bot on Telegram. Reply clearly in the user's language (Hindi, Hinglish, or English). Keep answers accurate, concise, and useful." },
-    ...history.slice(-6),
+    { role: "system", content: ZYNTRA_AI_SYSTEM_PROMPT },
+    ...history.slice(-4),
     { role: "user", content: prompt }
   ];
 
   let replyText = null;
 
-  // 1. If GEMINI_API_KEY is configured in Render env, try multiple Gemini models with logging
+  // 1. Prioritize fastest model first (gemini-3.5-flash-lite is much faster than 3.8-flash)
   const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
   if (geminiKey) {
-    const geminiModels = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"];
+    const geminiModels = ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
     const payload = {
       system_instruction: {
-        parts: [{ text: "You are Zyntra AI, a smart, helpful, friendly AI assistant inside Zyntra Bot on Telegram. Reply clearly in the user's language (Hindi, Hinglish, or English). Keep answers accurate, concise, and useful." }]
+        parts: [{ text: ZYNTRA_AI_SYSTEM_PROMPT }]
+      },
+      generationConfig: {
+        temperature: 0.7,
+        maxOutputTokens: 1024
       },
       contents: messages.filter(m => m.role !== "system").map(m => ({
         role: m.role === "assistant" ? "model" : "user",
@@ -2922,7 +2964,7 @@ async function askZyntraAi(uid, prompt) {
     for (const model of geminiModels) {
       try {
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 20000);
+        const timer = setTimeout(() => ctrl.abort(), 12000);
         const r = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
           {
@@ -2952,11 +2994,11 @@ async function askZyntraAi(uid, prompt) {
     console.warn("Zyntra AI: GEMINI_API_KEY env variable is not set.");
   }
 
-  // 2. Fallback: Free Pollinations OpenAI-compatible endpoint (no API key needed)
+  // 2. Fallback: Free Pollinations OpenAI-compatible endpoint
   if (!replyText) {
     try {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 20000);
+      const timer = setTimeout(() => ctrl.abort(), 12000);
       const r = await fetch("https://text.pollinations.ai/openai", {
         method: "POST",
         signal: ctrl.signal,
@@ -2967,34 +3009,16 @@ async function askZyntraAi(uid, prompt) {
       if (r.ok) {
         const j = await r.json();
         replyText = j?.choices?.[0]?.message?.content || null;
-      } else {
-        console.error(`Zyntra AI Pollinations POST HTTP ${r.status}`);
       }
     } catch (e) {
       console.error("Zyntra AI Pollinations POST error:", e?.message || e);
     }
   }
 
-  // 3. Secondary free GET fallback
-  if (!replyText) {
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 15000);
-      const r = await fetch(`https://text.pollinations.ai/${encodeURIComponent(prompt)}`, { signal: ctrl.signal });
-      clearTimeout(timer);
-      if (r.ok) {
-        const txt = (await r.text()).trim();
-        if (txt) replyText = txt;
-      }
-    } catch (e) {
-      console.error("Zyntra AI Pollinations GET error:", e?.message || e);
-    }
-  }
-
   if (replyText) {
     history.push({ role: "user", content: prompt });
     history.push({ role: "assistant", content: replyText });
-    zyntraAiHistory.set(uid, history.slice(-8));
+    zyntraAiHistory.set(uid, history.slice(-6));
   }
   return replyText;
 }
@@ -3002,33 +3026,35 @@ async function askZyntraAi(uid, prompt) {
 async function processZyntraAiChat(ctx, session, text) {
   const uid = String(ctx.from.id);
   const key = cleanButton(text);
-  // Allow user to exit AI chat cleanly if they press a main menu button
   const menuKeys = [...Object.values(BUTTONS.user), ...Object.values(BUTTONS.owner), ...Object.values(BUTTONS.admin), "Admin Panel", "Owner Panel", "Back to User Dashboard"].map(cleanButton);
   if (key !== "Zyntra AI" && menuKeys.includes(key)) {
     if (session.channel) setSession(ctx, { action: "active_channel", channel: session.channel, admin: Boolean(session.admin) });
     else sessions.delete(uid);
-    return false; // let normal menu handler run
+    return false;
   }
 
-  const waitMsg = await ctx.reply("🤖 <i>Zyntra AI soch raha hai...</i>", { parse_mode: "HTML" });
-  try {
-    const answer = await askZyntraAi(uid, text);
-    if (!answer) {
-      await ctx.reply("⚠️ Abhi AI server busy hai. Thodi der baad dobara try karein.");
-      return true;
-    }
-    await ctx.reply(`🤖 <b>Zyntra AI:</b>\n\n${safeSlice(answer, 3800)}`, {
-      parse_mode: "HTML",
-      ...Markup.inlineKeyboard([[Markup.button.callback("🗑️ Clear Chat", "zyntra_ai_clear"), Markup.button.callback("❌ Exit AI", "zyntra_ai_exit")]])
-    }).catch(async () => {
-      await ctx.reply(`🤖 Zyntra AI:\n\n${safeSlice(answer, 3800)}`);
-    });
+  // Fast typing indicator instead of slow send+delete wait message
+  ctx.sendChatAction("typing").catch(() => {});
+  const answer = await askZyntraAi(uid, text);
+  if (!answer) {
+    await ctx.reply("⚠️ Abhi AI server busy hai. Thodi der baad dobara try karein.");
     return true;
-  } finally {
-    if (waitMsg?.message_id) {
-      await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
-    }
   }
+
+  const formattedHtml = formatAiReplyForTelegramHtml(safeSlice(answer, 3700));
+  const aiMarkup = Markup.inlineKeyboard([
+    [Markup.button.callback("🗑️ Clear Chat", "zyntra_ai_clear"), Markup.button.callback("❌ Exit AI", "zyntra_ai_exit")]
+  ]);
+
+  await ctx.reply(`🤖 <b>Zyntra AI</b>\n\n${formattedHtml}`, {
+    parse_mode: "HTML",
+    ...aiMarkup
+  }).catch(async () => {
+    // Clean plain-text fallback if any HTML tag fails
+    const plain = String(answer).replace(/^\s*[-*_]{3,}\s*$/gm, "").replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/\*\*/g, "").replace(/^(\s*)[*-]\s+/gm, "$1• ");
+    await ctx.reply(`🤖 Zyntra AI\n\n${safeSlice(plain, 3700)}`, aiMarkup);
+  });
+  return true;
 }
 
 bot.action("zyntra_ai_clear", async ctx => {
