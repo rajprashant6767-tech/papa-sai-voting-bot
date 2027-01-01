@@ -652,7 +652,8 @@ const BUTTONS = {
     refer: "🎁 Refer & Earn (₹2)",
     tools: "🛠️ Tools",
     videoDl: "🎬 Video Downloader",
-    zyntraAi: "🤖 Zyntra AI"
+    zyntraAi: "🤖 Zyntra AI",
+    hosting: "🌐 Hosting"
   },
 
   admin: {
