@@ -651,7 +651,8 @@ const BUTTONS = {
     redeemPromo: "🎟️ Redeem Promo",
     refer: "🎁 Refer & Earn (₹2)",
     tools: "🛠️ Tools",
-    videoDl: "🎬 Video Downloader"
+    videoDl: "🎬 Video Downloader",
+    zyntraAi: "🤖 Zyntra AI"
   },
 
   admin: {
@@ -715,13 +716,13 @@ function userKeyboard() {
   const b = BUTTONS.user;
 
   return Markup.keyboard([
+    [b.zyntraAi, b.videoDl],
+    [b.tools, b.refer],
     [b.register, b.addVotes],
     [b.joinLiveBet, b.placeBet],
-    [b.balance, b.profile],
-    [b.addDeposit, b.withdraw],
-    [b.walletHistory, b.redeemPromo],
-    [b.refer, b.tools],
-    [b.videoDl]
+    [b.balance, b.addDeposit],
+    [b.withdraw, b.walletHistory],
+    [b.profile, b.redeemPromo]
   ]).resize();
 }
 
@@ -740,17 +741,21 @@ function channelUserDashboardKeyboard(isAdminUser = false, isOwnerUser = false) 
   const b = BUTTONS.user;
 
   const rows = [
+    [b.zyntraAi, b.videoDl],
+    [b.tools, b.refer],
     [b.register, b.addVotes],
     [b.joinLiveBet, b.placeBet],
-    [b.balance, b.profile],
-    [b.addDeposit, b.withdraw],
-    [b.walletHistory, b.redeemPromo],
-    [b.refer, b.tools],
-    [b.videoDl]
+    [b.balance, b.addDeposit],
+    [b.withdraw, b.walletHistory],
+    [b.profile, b.redeemPromo]
   ];
 
-  if (isAdminUser) rows.push(["🛡️ Admin Panel"]);
-  if (isOwnerUser) rows.push(["👑 Owner Panel"]);
+  if (isAdminUser || isOwnerUser) {
+    const panelRow = [];
+    if (isAdminUser) panelRow.push("🛡️ Admin Panel");
+    if (isOwnerUser) panelRow.push("👑 Owner Panel");
+    rows.push(panelRow);
+  }
 
   return Markup.keyboard(rows).resize();
 }
@@ -1027,8 +1032,15 @@ async function showChannelDashboard(ctx, channel, admin = false) {
     ? ""
     : `\n\n⏸️ Channel paused hai.\nReason: ${channel.pause_reason || "Owner ne temporarily pause kiya hai."}`;
 
+  const firstName = contestHtml(ctx.from?.first_name || "Friend");
   return ctx.reply(
-    `👋 <b>${BOT_NAME}</b> — Dashboard${statusLine}`,
+    `✨ <b>Welcome by Zyntra Bot</b> ✨\n\n` +
+    `Hello <b>${firstName}</b>! Aapka All-in-One Dashboard ready hai:\n\n` +
+    `🤖 <b>Zyntra AI</b> — Kisi bhi sawal ka smart jawab\n` +
+    `🎬 <b>Video Downloader</b> — Direct video links\n` +
+    `🛠️ <b>Tools</b> — QR, Password, Calculator, Fonts & more\n` +
+    `🏆 <b>Contests & Live Bets</b> — Vote, Play & Win\n` +
+    `💰 <b>Wallet</b> — Deposit, Withdraw & History${statusLine}`,
     { parse_mode: "HTML", ...channelUserDashboardKeyboard(adminUser, ownerUser) }
   );
 }
@@ -2527,27 +2539,26 @@ async function processToolInput(ctx, session, text) {
       if (!/^https?:\/\/\S+$/i.test(url)) {
         return ctx.reply("❌ Valid link bhejein (http:// ya https:// ke saath).");
       }
-      const waitMsg = await ctx.reply("⏳ Video link fetch ho raha hai...");
+      const waitMsg = await ctx.reply("⏳ Direct video extract ho raha hai...");
       try {
-        // 1. Direct MP4/video link
+        // 1. Direct MP4 / MOV / WEBM link
         if (/\.(mp4|mov|m4v|webm)(\?.*)?$/i.test(url)) {
           await ctx.replyWithVideo(url, { caption: "✅ Direct Video" }).catch(async () => {
-            await ctx.reply(`▶️ <b>Direct Video Link:</b>\n${contestHtml(url)}`, {
-              parse_mode: "HTML",
-              ...Markup.inlineKeyboard([[Markup.button.url("▶️ Watch / Download", url)]])
-            });
+            await ctx.reply(`❌ Telegram ne ye direct video URL accept nahi kiya (size/hotlink limit).\n🔗 ${contestHtml(url)}`, { parse_mode: "HTML" });
           });
           return;
         }
 
-        // 2. TeraBox link: multi-domain normalization + expanded fallback scraper APIs
-        if (/terabox|1024terabox|teraboxapp|teraboxlink|nephobox|mirrobox|terasharelink|1024tera|freeterabox/i.test(url)) {
-          const normalizedUrl = url
-            .replace(/https?:\/\/(?:www\.)?(teraboxlink\.com|teraboxapp\.com|1024terabox\.com|terabox\.app|nephobox\.com|mirrobox\.com|terasharelink\.com|freeterabox\.com)/i, "https://www.terabox.app");
+        // 2. TeraBox (including teraboxshare.com, 1024tera.com, teraboxlink.com, etc.)
+        if (/terabox|1024tera|terashare|nephobox|mirrobox|freeterabox/i.test(url)) {
+          const normalizedUrl = url.replace(
+            /https?:\/\/(?:www\.)?(teraboxshare\.com|teraboxlink\.com|teraboxapp\.com|1024terabox\.com|1024tera\.com|terabox\.app|nephobox\.com|mirrobox\.com|terasharelink\.com|freeterabox\.com)/i,
+            "https://www.terabox.app"
+          );
           const sMatch = url.match(/\/s\/([A-Za-z0-9_-]+)/);
           const surl = sMatch ? sMatch[1] : null;
-
           const urlsToTry = [...new Set([normalizedUrl, url])];
+
           let directUrl = null;
           let streamUrl = null;
           let fileName = "TeraBox Video";
@@ -2575,35 +2586,15 @@ async function processToolInput(ctx, session, text) {
           const extractLinks = (j) => {
             if (!j || typeof j !== "object") return;
             const dlink =
-              j.dlink ||
-              j.download_link ||
-              j.direct_link ||
-              j.downloadUrl ||
-              j.download_url ||
-              j.url ||
-              j["🔗 Direct Link"] ||
-              j.list?.[0]?.dlink ||
-              j.list?.[0]?.download_link ||
-              j.data?.dlink ||
-              j.data?.download_link ||
-              j.data?.url ||
-              j.data?.list?.[0]?.dlink;
+              j.dlink || j.download_link || j.direct_link || j.downloadUrl || j.download_url || j.url ||
+              j["🔗 Direct Link"] || j.list?.[0]?.dlink || j.list?.[0]?.download_link ||
+              j.data?.dlink || j.data?.download_link || j.data?.url || j.data?.list?.[0]?.dlink;
             const sLink =
-              j.stream_url ||
-              j.streaming_url ||
-              j.play_url ||
-              j.fast_url ||
-              j.list?.[0]?.stream_url ||
-              j.data?.stream_url ||
-              j.data?.streaming_url;
+              j.stream_url || j.streaming_url || j.play_url || j.fast_url ||
+              j.list?.[0]?.stream_url || j.data?.stream_url || j.data?.streaming_url;
             const name =
-              j.file_name ||
-              j.filename ||
-              j.name ||
-              j["📄 File Name"] ||
-              j.list?.[0]?.server_filename ||
-              j.list?.[0]?.filename ||
-              j.data?.file_name;
+              j.file_name || j.filename || j.name || j["📄 File Name"] ||
+              j.list?.[0]?.server_filename || j.list?.[0]?.filename || j.data?.file_name;
             if (name) fileName = String(name);
             if (!directUrl && dlink && /^https?:\/\//i.test(String(dlink))) directUrl = String(dlink);
             if (!streamUrl && sLink && /^https?:\/\//i.test(String(sLink))) streamUrl = String(sLink);
@@ -2628,66 +2619,48 @@ async function processToolInput(ctx, session, text) {
 
           const bestLink = directUrl || streamUrl;
           if (bestLink) {
-            const btns = [];
-            if (directUrl) btns.push([Markup.button.url("⬇️ Direct Download Video", directUrl)]);
-            if (streamUrl && streamUrl !== directUrl) btns.push([Markup.button.url("▶️ Direct Stream / Watch", streamUrl)]);
-            await ctx.replyWithVideo(bestLink, { caption: `✅ ${safeSlice(fileName, 120)}` }).catch(async () => {
+            const sent = await ctx.replyWithVideo(bestLink, { caption: `✅ ${safeSlice(fileName, 120)}` }).then(() => true).catch(() => false);
+            if (!sent) {
               await ctx.reply(
-                `🎬 <b>${contestHtml(fileName)}</b>\n\n` +
-                `Telegram 50MB direct upload limit ya hotlink block ki wajah se video yahan seedha play nahi ho paaya, lekin direct link ready hai:`,
-                {
-                  parse_mode: "HTML",
-                  ...Markup.inlineKeyboard(btns)
-                }
+                `⚠️ <b>${contestHtml(fileName)}</b> ka direct link mila, par file 50MB se badi hone ya hotlink block ke karan Telegram mein upload nahi ho saki.\n\n` +
+                `Direct URL:\n<code>${contestHtml(bestLink)}</code>`,
+                { parse_mode: "HTML" }
               );
-            });
+            }
             return;
           }
 
-          // Clean online player fallback buttons if all free scraper APIs are currently rate-limited
-          const fallbackButtons = [
-            [Markup.button.url("▶️ Play Online (TeraBox Player)", `https://www.teraboxplayer.in/?url=${encodeURIComponent(normalizedUrl)}`)],
-            [Markup.button.url("⬇️ Download via 1024Tera", `https://1024teradownloader.com/?url=${encodeURIComponent(normalizedUrl)}`)]
-          ];
           return ctx.reply(
-            `⚠️ <b>Free TeraBox scraper APIs abhi rate-limited/down hain.</b>\n\n` +
-            `Neeche buttons se aap is video ko bina app ke seedha <b>online play ya download</b> kar sakte hain:`,
-            {
-              parse_mode: "HTML",
-              ...Markup.inlineKeyboard(fallbackButtons)
-            }
+            `❌ <b>Direct video fetch nahi ho paaya.</b>\n\n` +
+            `Abhi free TeraBox scraper APIs rate-limited ya down hain, isliye bina external site ke direct video extract nahi ho raha.\n\n` +
+            `<i>Tip: Thodi der baad dobara try karein ya Render env mein apni private <code>TERABOX_API_URL</code> set karein.</i>`,
+            { parse_mode: "HTML" }
           );
         }
 
-        // 3. YouTube / Instagram / General social links via Cobalt API
+        // 3. YouTube / Instagram / Social links via Cobalt API
         try {
           const cobaltResp = await fetch("https://api.cobalt.tools/", {
             method: "POST",
-            headers: {
-              "Accept": "application/json",
-              "Content-Type": "application/json"
-            },
+            headers: { "Accept": "application/json", "Content-Type": "application/json" },
             body: JSON.stringify({ url })
           });
           if (cobaltResp.ok) {
             const data = await cobaltResp.json();
             const mediaUrl = data?.url || data?.picker?.[0]?.url;
             if (mediaUrl && /^https?:\/\//i.test(mediaUrl)) {
-              await ctx.replyWithVideo(mediaUrl, { caption: "✅ Direct Video" }).catch(async () => {
-                await ctx.reply(`▶️ <b>Direct Video Link:</b>\n${contestHtml(mediaUrl)}`, {
-                  parse_mode: "HTML",
-                  ...Markup.inlineKeyboard([[Markup.button.url("▶️ Watch / Download Video", mediaUrl)]])
-                });
-              });
+              const sent = await ctx.replyWithVideo(mediaUrl, { caption: "✅ Direct Video" }).then(() => true).catch(() => false);
+              if (!sent) {
+                await ctx.reply(`⚠️ File size ya hotlink limit ke karan direct upload nahi hua.\n\nDirect URL:\n<code>${contestHtml(mediaUrl)}</code>`, { parse_mode: "HTML" });
+              }
               return;
             }
           }
         } catch (_) {}
 
         return ctx.reply(
-          `⚠️ <b>Is link ka direct stream abhi auto-extract nahi ho paaya.</b>\n\n` +
-          `🔗 Original Link:\n${contestHtml(url)}\n\n` +
-          `<i>Note: Public links zyada tar kaam karte hain; private ya rate-limited links (jaise DiskWala) third-party API se direct fetch nahi hote.</i>`,
+          `❌ <b>Is link ka direct video extract nahi ho paaya.</b>\n\n` +
+          `<i>Private ya protected links third-party APIs se direct download nahi hote.</i>`,
           { parse_mode: "HTML" }
         );
       } finally {
@@ -2918,6 +2891,129 @@ bot.action(/^otool_freelimit:([a-z0-9_]+)$/, async ctx => {
   return ctx.reply("🎁 Payment maangne se pehle kitni FREE uses allow karni hain? Number bhejein (0 se 1000). Cancel: /cancel");
 });
 // ---------------- END ALL-IN-ONE TOOLS SECTION ----------------
+
+// ---------------- ZYNTRA AI ASSISTANT ----------------
+const zyntraAiHistory = new Map(); // uid -> [{ role, content }]
+
+async function askZyntraAi(uid, prompt) {
+  const history = zyntraAiHistory.get(uid) || [];
+  const messages = [
+    { role: "system", content: "You are Zyntra AI, a smart, helpful, friendly AI assistant inside Zyntra Bot on Telegram. Reply clearly in the user's language (Hindi, Hinglish, or English). Keep answers accurate, concise, and useful." },
+    ...history.slice(-6),
+    { role: "user", content: prompt }
+  ];
+
+  let replyText = null;
+
+  // 1. If GEMINI_API_KEY is configured in Render env, use Gemini API
+  if (process.env.GEMINI_API_KEY) {
+    try {
+      const r = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: messages.filter(m => m.role !== "system").map(m => ({
+              role: m.role === "assistant" ? "model" : "user",
+              parts: [{ text: m.content }]
+            }))
+          })
+        }
+      );
+      if (r.ok) {
+        const j = await r.json();
+        replyText = j?.candidates?.[0]?.content?.parts?.[0]?.text || null;
+      }
+    } catch (_) {}
+  }
+
+  // 2. Fallback: Free Pollinations OpenAI-compatible endpoint (no API key needed)
+  if (!replyText) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 20000);
+      const r = await fetch("https://text.pollinations.ai/openai", {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "openai", messages })
+      });
+      clearTimeout(timer);
+      if (r.ok) {
+        const j = await r.json();
+        replyText = j?.choices?.[0]?.message?.content || null;
+      }
+    } catch (_) {}
+  }
+
+  // 3. Secondary free GET fallback
+  if (!replyText) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      const r = await fetch(`https://text.pollinations.ai/${encodeURIComponent(prompt)}`, { signal: ctrl.signal });
+      clearTimeout(timer);
+      if (r.ok) {
+        const txt = (await r.text()).trim();
+        if (txt) replyText = txt;
+      }
+    } catch (_) {}
+  }
+
+  if (replyText) {
+    history.push({ role: "user", content: prompt });
+    history.push({ role: "assistant", content: replyText });
+    zyntraAiHistory.set(uid, history.slice(-8));
+  }
+  return replyText;
+}
+
+async function processZyntraAiChat(ctx, session, text) {
+  const uid = String(ctx.from.id);
+  const key = cleanButton(text);
+  // Allow user to exit AI chat cleanly if they press a main menu button
+  const menuKeys = [...Object.values(BUTTONS.user), ...Object.values(BUTTONS.owner), ...Object.values(BUTTONS.admin), "Admin Panel", "Owner Panel", "Back to User Dashboard"].map(cleanButton);
+  if (key !== "Zyntra AI" && menuKeys.includes(key)) {
+    if (session.channel) setSession(ctx, { action: "active_channel", channel: session.channel, admin: Boolean(session.admin) });
+    else sessions.delete(uid);
+    return false; // let normal menu handler run
+  }
+
+  const waitMsg = await ctx.reply("🤖 <i>Zyntra AI soch raha hai...</i>", { parse_mode: "HTML" });
+  try {
+    const answer = await askZyntraAi(uid, text);
+    if (!answer) {
+      await ctx.reply("⚠️ Abhi AI server busy hai. Thodi der baad dobara try karein.");
+      return true;
+    }
+    await ctx.reply(`🤖 <b>Zyntra AI:</b>\n\n${safeSlice(answer, 3800)}`, {
+      parse_mode: "HTML",
+      ...Markup.inlineKeyboard([[Markup.button.callback("🗑️ Clear Chat", "zyntra_ai_clear"), Markup.button.callback("❌ Exit AI", "zyntra_ai_exit")]])
+    }).catch(async () => {
+      await ctx.reply(`🤖 Zyntra AI:\n\n${safeSlice(answer, 3800)}`);
+    });
+    return true;
+  } finally {
+    if (waitMsg?.message_id) {
+      await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
+    }
+  }
+}
+
+bot.action("zyntra_ai_clear", async ctx => {
+  zyntraAiHistory.delete(String(ctx.from.id));
+  await ctx.answerCbQuery("Chat history clear ho gayi!");
+});
+bot.action("zyntra_ai_exit", async ctx => {
+  const s = getSession(ctx);
+  if (s?.channel) setSession(ctx, { action: "active_channel", channel: s.channel, admin: Boolean(s.admin) });
+  else sessions.delete(String(ctx.from.id));
+  await ctx.answerCbQuery("Zyntra AI band ho gaya.");
+  return ctx.reply("👋 Zyntra AI chat band ho gaya. Dashboard se koi bhi option choose karein.");
+});
+// ---------------- END ZYNTRA AI ASSISTANT ----------------
+
 
 
 // ---------------- REFER & EARN SYSTEM (₹2 🟡 BOTH USERS ON ₹5+ FIRST DEPOSIT) ----------------
@@ -5283,6 +5379,12 @@ bot.on("text", async ctx => {
     return processToolInput(ctx, session, text);
   }
 
+  if (session && session.action === "zyntra_ai_chat") {
+    const handled = await processZyntraAiChat(ctx, session, text);
+    if (handled) return;
+    session = getSession(ctx);
+  }
+
   if (session) {
     const adminSession = Boolean(session.admin && session.channel) &&
       await isChannelPaymentAdmin(uid, session.channel.id).catch(() => false);
@@ -6241,6 +6343,15 @@ bot.on("text", async ctx => {
   if (key === "Check Balance") return showWalletBalance(ctx, active?.channel);
   if (key.startsWith("Refer & Earn")) return showReferMenu(ctx);
   if (key === "Tools") return showToolsMenu(ctx);
+  if (key === "Zyntra AI") {
+    setSession(ctx, { action: "zyntra_ai_chat", channel: active?.channel || null, admin: Boolean(active?.admin) });
+    return ctx.reply(
+      "🤖 <b>Zyntra AI Active!</b>\n\n" +
+      "Ab aap mujhse kuch bhi pooch sakte hain — sawal, coding, writing, translation ya general chat.\n\n" +
+      "<i>Exit karne ke liye /cancel bhejein ya koi aur menu button dabayein.</i>",
+      { parse_mode: "HTML" }
+    );
+  }
   if (key === "Video Downloader") {
     setSession(ctx, { action: "tool_input", toolKey: "video_dl", channel: active?.channel || null, admin: Boolean(active?.admin) });
     return ctx.reply("🎬 <b>VIDEO DOWNLOADER</b>\n\nKoi bhi link bhejein (YouTube, Instagram, TeraBox, DiskWala ya direct .mp4):\n\nCancel: /cancel", { parse_mode: "HTML" });
