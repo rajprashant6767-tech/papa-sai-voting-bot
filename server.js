@@ -27,6 +27,68 @@ app.get("/deposit-qr/:key.png", (req, res) => {
   return res.status(200).send(item.buffer);
 });
 
+function cacheGeneratedImageBuffer(buffer, ttlMs = 15 * 60 * 1000) {
+  const key = crypto.randomBytes(16).toString("hex");
+  const expiresAt = Date.now() + ttlMs;
+  depositQrImages.set(key, { buffer, expiresAt });
+  setTimeout(() => depositQrImages.delete(key), ttlMs).unref?.();
+  return `${APP_URL}/deposit-qr/${key}.png`;
+}
+
+async function sendImageWithFallback(ctx, bufferOrUrl, caption) {
+  let target = bufferOrUrl;
+  if (Buffer.isBuffer(bufferOrUrl) && APP_URL) {
+    target = cacheGeneratedImageBuffer(bufferOrUrl);
+  }
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await ctx.replyWithPhoto(target, { caption });
+      return true;
+    } catch (e) {
+      const msg = String(e?.description || e?.message || "").toLowerCase();
+      console.warn(`sendImageWithFallback attempt ${attempt} failed:`, msg);
+      if (attempt === 3 && Buffer.isBuffer(bufferOrUrl) && typeof target === "string") {
+        try {
+          await ctx.replyWithPhoto({ source: bufferOrUrl }, { caption });
+          return true;
+        } catch (e2) {
+          console.error("sendImageWithFallback direct buffer failed:", e2?.message || e2);
+        }
+      }
+      await new Promise(r => setTimeout(r, 800 * attempt));
+    }
+  }
+  return false;
+}
+
+async function fetchPollinationsImageBuffer(promptText, width = 1024, height = 1024) {
+  const encoded = encodeURIComponent(promptText);
+  const endpoints = [
+    `https://image.pollinations.ai/prompt/${encoded}?width=${width}&height=${height}&nologo=true`,
+    `https://pollinations.ai/p/${encoded}?width=${width}&height=${height}&nologo=true`
+  ];
+  for (const url of endpoints) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 25000);
+      const r = await fetch(url, {
+        signal: ctrl.signal,
+        headers: { "User-Agent": "Mozilla/5.0", "Accept": "image/*" }
+      });
+      clearTimeout(timer);
+      if (r.ok) {
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (buf.length > 4096) return buf;
+      }
+    } catch (e) {
+      console.warn("Pollinations fetch failed:", url, e?.message || e);
+    }
+  }
+  return null;
+}
+
+
 // ---------------- MINI APP WEB DEVICE VERIFICATION (ANTI-FAKE REFERRAL) ----------------
 function getClientIp(req) {
   const xff = req.headers["x-forwarded-for"];
@@ -2192,24 +2254,49 @@ async function processDueChannelPromoExpiries() {
 async function redeemChannelPromo(ctx,session,rawCode) {
   const code=String(rawCode||"").trim().toUpperCase();
   if(!/^[A-Z0-9_-]{4,32}$/.test(code)) return ctx.reply("❌ Valid promo code bhejein.");
-  const result=await supabaseRpc("zyntra_claim_channel_promo",{
-    p_channel_id:Number(session.channel.id),p_telegram_id:String(ctx.from.id),p_promo_code:code
-  });
+  const uid=String(ctx.from.id);
+  const cid=Number(session?.channel?.id||0);
+
+  // Global promo lookup (channel-independent)
+  const rows=await supabaseTable(`zyntra_channel_promos?select=*&promo_code=eq.${encodeURIComponent(code)}&limit=1`);
+  const promo=rows?.[0];
   if (session.channel) setSession(ctx, { action: "active_channel", channel: session.channel, admin: isOwner(ctx) });
-  else sessions.delete(String(ctx.from.id));
-  if(!result?.ok) {
-    const messages={
-      PROMO_NOT_FOUND:"❌ Is channel ke liye ye promo code nahi mila.",
-      PROMO_NOT_STARTED:"⏳ Ye promo abhi start nahi hua hai.",
-      PROMO_EXPIRED:"⌛ Is promo ki validity khatam ho gayi hai.",
-      PROMO_INACTIVE:"❌ Ye promo ab active nahi hai.",
-      PROMO_LIMIT_REACHED:"❌ Is promo ke saare uses complete ho chuke hain.",
-      PROMO_ALREADY_REDEEMED:"⚠️ Aap is promo ko pehle hi redeem kar chuke hain.",
-      CHANNEL_NOT_JOINED:"❌ Pehle selected channel join karein, phir redeem karein."
-    };
-    return ctx.reply(messages[result?.code]||"❌ Promo redeem nahi ho saka. Dobara try karein.");
-  }
-  return ctx.reply(`🎉 Promo successfully redeemed!\n\nWallet credited: ₹${Number(result.reward_amount).toFixed(2)}\nNew balance: ₹${Number(result.new_balance).toFixed(2)}`);
+  else sessions.delete(uid);
+
+  if(!promo) return ctx.reply("❌ Ye promo code nahi mila.");
+  if(promo.status!=="active") return ctx.reply("❌ Ye promo ab active nahi hai.");
+  const nowMs=Date.now();
+  if(promo.starts_at && new Date(promo.starts_at).getTime()>nowMs) return ctx.reply("⏳ Ye promo abhi start nahi hua hai.");
+  if(promo.ends_at && new Date(promo.ends_at).getTime()<=nowMs) return ctx.reply("⌛ Is promo ki validity khatam ho gayi hai.");
+  if(Number(promo.redeemed_count||0)>=Number(promo.max_redemptions||0)) return ctx.reply("❌ Is promo ke saare uses complete ho chuke hain.");
+
+  // Check if user already redeemed this promo in ANY channel (global ledger/claim check)
+  const priorLedger=await supabaseTable(
+    `zyntra_wallet_ledger?select=id&telegram_id=eq.${encodeURIComponent(uid)}&entry_type=eq.promo_reward&note=like.*${encodeURIComponent(code)}*&limit=1`
+  ).catch(()=>[]);
+  if(priorLedger?.length) return ctx.reply("⚠️ Aap is promo ko pehle hi redeem kar chuke hain.");
+
+  const nextCount=Number(promo.redeemed_count||0)+1;
+  const claimed=await supabaseTable(
+    `zyntra_channel_promos?id=eq.${Number(promo.id)}&status=eq.active&redeemed_count=eq.${Number(promo.redeemed_count||0)}`,
+    {method:"PATCH",body:{redeemed_count:nextCount,updated_at:new Date().toISOString()}}
+  );
+  if(!claimed?.length) return ctx.reply("⚠️ Promo limit full ho gayi ya dobara try karein.");
+
+  const reward=Number(promo.reward_amount||0);
+  await supabaseTable("zyntra_wallet_ledger",{
+    method:"POST",
+    body:[{
+      telegram_id:uid,
+      channel_id:cid,
+      entry_type:"promo_reward",
+      amount:reward,
+      note:`Promo ${code} (Global)`,
+      wallet_type:"deposit"
+    }]
+  });
+  const bal=await getUserDualBalances(uid,cid);
+  return ctx.reply(`🎉 Promo successfully redeemed!\n\nWallet credited: ₹${reward.toFixed(2)}\nNew balance: ₹${bal.total.toFixed(2)}`);
 }
 /* ---------------- END CHANNEL PROMO REWARDS ---------------- */
 
@@ -3383,18 +3470,19 @@ async function processZyntraAiChat(ctx, session, text) {
     return false;
   }
 
-  // Check if user wants a generated IMAGE
+  // Check if user wants a generated IMAGE (Question sheet, Logo, Poster, Art, etc.)
   const isImageRequest =
-    /\b(photo|image|pic|picture|wallpaper|logo|drawing|poster|art|tasveer|diagram|chart|infographic)\b/i.test(text) &&
-    (/\b(generate|create|make|banao|draw|do|de|show|dikhao|send|bhejo|ka|ki|ke)\b/i.test(text) || /\bphoto\b/i.test(text));
+    /\b(photo|image|pic|picture|wallpaper|logo|drawing|poster|art|tasveer|diagram|chart|infographic|icon|banner)\b/i.test(text) &&
+    (/\b(generate|create|make|banao|draw|do|de|show|dikhao|send|bhejo|ka|ki|ke|design)\b/i.test(text) || /\b(photo|logo)\b/i.test(text));
 
   if (isImageRequest) {
     const wantsQuestionCard = /\b(question|questions|mcq|mcqs|pyq|notes|formula|formulas|sheet|worksheet|exam|test|iska|uska|in)\b/i.test(text);
     const history = zyntraAiHistory.get(uid) || [];
     const lastAssistantMsg = [...history].reverse().find(m => m.role === "assistant")?.content || "";
 
+    ctx.sendChatAction("upload_photo").catch(() => {});
+
     if (wantsQuestionCard && lastAssistantMsg) {
-      ctx.sendChatAction("upload_photo").catch(() => {});
       const cleanSheetText = convertLatexToPlainUnicode(lastAssistantMsg)
         .replace(/^\s*[-*_]{3,}\s*$/gm, "")
         .replace(/^\s{0,3}#{1,6}\s+/gm, "")
@@ -3404,8 +3492,8 @@ async function processZyntraAiChat(ctx, session, text) {
 
       const lines = cleanSheetText.split("\n").map(l => l.trim()).filter(Boolean);
       const wrappedLines = [];
-      const maxCharsPerLine = 54;
-      for (const line of lines.slice(0, 36)) {
+      const maxCharsPerLine = 52;
+      for (const line of lines.slice(0, 32)) {
         const words = line.split(/\s+/);
         let cur = "";
         for (const w of words) {
@@ -3418,14 +3506,14 @@ async function processZyntraAiChat(ctx, session, text) {
           }
         }
         if (cur) wrappedLines.push(cur);
-        if (wrappedLines.length >= 34) break;
+        if (wrappedLines.length >= 28) break;
       }
 
       const width = 1080;
       const lineHeight = 36;
-      const headerHeight = 130;
-      const footerHeight = 70;
-      const height = Math.max(720, headerHeight + wrappedLines.length * lineHeight + footerHeight);
+      const headerHeight = 126;
+      const footerHeight = 72;
+      const height = Math.max(680, headerHeight + wrappedLines.length * lineHeight + footerHeight);
 
       const escapeSvg = s => String(s).replace(/[&<>"']/g, c => ({
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;"
@@ -3436,7 +3524,7 @@ async function processZyntraAiChat(ctx, session, text) {
         const isQ = /^(Q\d*[:.]|•\s*(?:Real|Quadratic|Arithmetic|Coordinate|Trigonometry|Circles|Probability))/i.test(l);
         const fill = isQ ? "#fde68a" : "#e2e8f0";
         const weight = isQ ? "700" : "400";
-        return `<text x="56" y="${y}" fill="${fill}" font-size="25" font-weight="${weight}" font-family="DejaVu Sans, Arial, sans-serif">${escapeSvg(l)}</text>`;
+        return `<text x="56" y="${y}" fill="${fill}" font-size="24" font-weight="${weight}" font-family="DejaVu Sans, Arial, sans-serif">${escapeSvg(l)}</text>`;
       }).join("\n");
 
       const svg = `<?xml version="1.0" encoding="UTF-8"?>
@@ -3457,20 +3545,51 @@ async function processZyntraAiChat(ctx, session, text) {
 
       try {
         const pngBuf = await sharp(Buffer.from(svg)).png().toBuffer();
-        await ctx.replyWithPhoto({ source: pngBuf }, { caption: "📝 Question Sheet Image (Zyntra AI)" });
-        return true;
+        const sent = await sendImageWithFallback(ctx, pngBuf, "📝 Question Sheet Image (Zyntra AI)");
+        if (sent) return true;
       } catch (e) {
         console.error("Question sheet image render failed:", e?.message || e);
       }
     }
 
-    ctx.sendChatAction("upload_photo").catch(() => {});
-    const visualPrompt = wantsQuestionCard && lastAssistantMsg
-      ? `Clean educational study poster with exam questions and answers on a dark blue board: ${safeSlice(lastAssistantMsg.replace(/\s+/g, " "), 220)}`
+    const isLogoRequest = /\b(logo|icon|emblem|brand|badge)\b/i.test(text);
+    const visualPrompt = isLogoRequest
+      ? `Minimalist modern vector logo design, clean geometric icon on solid dark background, sharp edges, high contrast: ${safeSlice(text, 180)}`
       : text;
-    const imgUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(visualPrompt)}?width=1024&height=1024&nologo=true`;
-    const sent = await ctx.replyWithPhoto(imgUrl, { caption: `🎨 Generated by Zyntra AI\nPrompt: ${safeSlice(text, 150)}` }).then(() => true).catch(() => false);
-    if (sent) return true;
+
+    const imgBuf = await fetchPollinationsImageBuffer(visualPrompt, 1024, 1024);
+    if (imgBuf) {
+      const sent = await sendImageWithFallback(ctx, imgBuf, `🎨 Generated by Zyntra AI\nPrompt: ${safeSlice(text, 150)}`);
+      if (sent) return true;
+    }
+
+    const fallbackUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(visualPrompt)}?width=1024&height=1024&nologo=true`;
+    const sentFallback = await sendImageWithFallback(ctx, fallbackUrl, `🎨 Generated by Zyntra AI\nPrompt: ${safeSlice(text, 150)}`);
+    if (sentFallback) return true;
+
+    const logoLabel = String(text.replace(/\b(logo|icon|emblem|brand|badge|photo|image|banao|generate|create|make|design)\b/gi, "").trim() || "ZYNTRA")
+      .slice(0, 26).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&apos;"}[c]));
+    const fallbackSvg = `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="120" fill="url(#lg)"/>
+  <circle cx="512" cy="430" r="190" fill="none" stroke="#38bdf8" stroke-width="18"/>
+  <text x="512" y="468" text-anchor="middle" fill="#ffffff" font-size="120" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Z</text>
+  <text x="512" y="720" text-anchor="middle" fill="#e2e8f0" font-size="52" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">${logoLabel}</text>
+  <text x="512" y="790" text-anchor="middle" fill="#93c5fd" font-size="28" font-family="DejaVu Sans, Arial, sans-serif">Zyntra AI Brand Card</text>
+</svg>`;
+    try {
+      const fbPng = await sharp(Buffer.from(fallbackSvg)).png().toBuffer();
+      const sentCard = await sendImageWithFallback(ctx, fbPng, `🎨 Zyntra AI Card (Fallback)\nPrompt: ${safeSlice(text, 150)}`);
+      if (sentCard) return true;
+    } catch (_) {}
+    await ctx.reply("⚠️ Abhi image server busy hai. Thodi der baad dobara try karein.");
+    return true;
   }
 
   // Check if user wants a downloadable TXT / MD / CSV file
@@ -3803,7 +3922,7 @@ bot.action(/^promo_disable:(\d+)$/,async ctx=>{
   const s=getSession(ctx),id=Number(ctx.match[1]);
   if(!s?.channel||!(await ensurePromoAdmin(ctx,s.channel))) return ctx.answerCbQuery("Permission nahi hai.",{show_alert:true});
   try{
-    await supabaseTable(`zyntra_channel_promos?id=eq.${id}&channel_id=eq.${Number(s.channel.id)}&status=eq.active`,{method:"PATCH",body:{status:"inactive",updated_at:new Date().toISOString()}});
+    await supabaseTable(`zyntra_channel_promos?id=eq.${id}&status=eq.active`,{method:"PATCH",body:{status:"inactive",updated_at:new Date().toISOString()}});
     await ctx.answerCbQuery("Promo stopped");
     return showChannelPromos(ctx,s.channel);
   }catch(e){console.error("Promo disable:",e);return ctx.answerCbQuery("Promo stop nahi hua.",{show_alert:true});}
@@ -3811,7 +3930,7 @@ bot.action(/^promo_disable:(\d+)$/,async ctx=>{
 bot.action(/^promo_edit:(\d+)$/,async ctx=>{
   const s=getSession(ctx),id=Number(ctx.match[1]);
   if(!s?.channel||!(await ensurePromoAdmin(ctx,s.channel))) return ctx.answerCbQuery("Permission nahi hai.",{show_alert:true});
-  const rows=await supabaseTable(`zyntra_channel_promos?select=id,reward_amount,max_redemptions,redeemed_count&channel_id=eq.${Number(s.channel.id)}&id=eq.${id}&status=eq.active&limit=1`);
+  const rows=await supabaseTable(`zyntra_channel_promos?select=id,reward_amount,max_redemptions,redeemed_count&id=eq.${id}&status=eq.active&limit=1`);
   const p=rows?.[0];
   if(!p) return ctx.answerCbQuery("Promo available nahi hai.",{show_alert:true});
   await ctx.answerCbQuery();
@@ -6330,7 +6449,7 @@ bot.on("text", async ctx => {
       const n=Number(text);
       if(!Number.isInteger(n)||n<session.redeemedCount||n>100000) return ctx.reply(`❌ ${session.redeemedCount} ya usse zyada aur 100000 tak number bhejein.`);
       if(!(await ensurePromoAdmin(ctx,session.channel))){sessions.delete(uid);return ctx.reply("Permission nahi hai.");}
-      await supabaseTable(`zyntra_channel_promos?id=eq.${session.promoId}&channel_id=eq.${Number(session.channel.id)}&status=eq.active`,{method:"PATCH",body:{reward_amount:session.newReward,max_redemptions:n,updated_at:new Date().toISOString()}});
+      await supabaseTable(`zyntra_channel_promos?id=eq.${session.promoId}&status=eq.active`,{method:"PATCH",body:{reward_amount:session.newReward,max_redemptions:n,updated_at:new Date().toISOString()}});
       setSession(ctx,{action:"active_channel",channel:session.channel,admin:true});
       return ctx.reply("✅ Promo update ho gaya.",promoManagerKeyboard());
     }
@@ -6901,7 +7020,7 @@ bot.on("text", async ctx => {
   if (key === "Redeem Promo") {
     if (!active?.channel) return ctx.reply("Pehle channel select karein.");
     setSession(ctx,{action:"promo_redeem_code",channel:active.channel,admin:false});
-    return ctx.reply(`🎟️ ${active.channel.channel_name} ka promo code bhejein. Ek user ek promo ko sirf ek baar redeem kar sakta hai. Cancel: /cancel`);
+    return ctx.reply(`🎟️ Promo code bhejein (sabhi channels ke liye valid). Ek user ek promo ko sirf ek baar redeem kar sakta hai. Cancel: /cancel`);
   }
   if (key === "Register Now") {
     return registerActiveContestForChannel(ctx, active?.channel);
