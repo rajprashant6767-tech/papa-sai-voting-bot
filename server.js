@@ -2943,7 +2943,7 @@ async function askZyntraAi(uid, prompt) {
 
   let replyText = null;
 
-  // 1. Prioritize fastest model first (gemini-3.5-flash-lite is much faster than 3.8-flash)
+  // 1. Gemini API with 503 auto-retry
   const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
   if (geminiKey) {
     const geminiModels = ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
@@ -2962,39 +2962,80 @@ async function askZyntraAi(uid, prompt) {
     };
 
     for (const model of geminiModels) {
-      try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 12000);
-        const r = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
-          {
-            method: "POST",
-            signal: ctrl.signal,
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 12000);
+          const r = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+            {
+              method: "POST",
+              signal: ctrl.signal,
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload)
+            }
+          );
+          clearTimeout(timer);
+          if (r.ok) {
+            const j = await r.json();
+            const text = j?.candidates?.[0]?.content?.parts?.[0]?.text || null;
+            if (text) {
+              replyText = text;
+              break;
+            }
+          } else {
+            const errBody = await r.text().catch(() => "");
+            console.error(`Zyntra AI Gemini (${model}) attempt ${attempt} HTTP ${r.status}:`, errBody.slice(0, 200));
+            if (r.status === 503 && attempt === 1) {
+              await new Promise(res => setTimeout(res, 1200));
+              continue;
+            }
           }
-        );
-        clearTimeout(timer);
-        if (r.ok) {
-          const j = await r.json();
-          const text = j?.candidates?.[0]?.content?.parts?.[0]?.text || null;
-          if (text) {
-            replyText = text;
-            break;
-          }
-        } else {
-          const errBody = await r.text().catch(() => "");
-          console.error(`Zyntra AI Gemini (${model}) HTTP ${r.status}:`, errBody.slice(0, 300));
+        } catch (e) {
+          console.error(`Zyntra AI Gemini (${model}) attempt ${attempt} error:`, e?.message || e);
         }
-      } catch (e) {
-        console.error(`Zyntra AI Gemini (${model}) error:`, e?.message || e);
+        break;
       }
+      if (replyText) break;
     }
   } else {
     console.warn("Zyntra AI: GEMINI_API_KEY env variable is not set.");
   }
 
-  // 2. Fallback: Free Pollinations OpenAI-compatible endpoint
+  // 2. Fast Groq API fallback (Llama 3) when Gemini returns 503 / is busy
+  const groqKey = (process.env.GROQ_API_KEY || "").trim();
+  if (!replyText && groqKey) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 12000);
+      const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${groqKey}`
+        },
+        body: JSON.stringify({
+          model: "llama-3.3-70b-versatile",
+          messages,
+          temperature: 0.7,
+          max_tokens: 1024
+        })
+      });
+      clearTimeout(timer);
+      if (r.ok) {
+        const j = await r.json();
+        replyText = j?.choices?.[0]?.message?.content || null;
+      } else {
+        const errBody = await r.text().catch(() => "");
+        console.error(`Zyntra AI Groq HTTP ${r.status}:`, errBody.slice(0, 200));
+      }
+    } catch (e) {
+      console.error("Zyntra AI Groq error:", e?.message || e);
+    }
+  }
+
+  // 3. Final fallback: Free Pollinations OpenAI-compatible endpoint
   if (!replyText) {
     try {
       const ctrl = new AbortController();
