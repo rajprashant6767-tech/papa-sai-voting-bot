@@ -2908,7 +2908,7 @@ async function askZyntraAi(uid, prompt) {
   // 1. If GEMINI_API_KEY is configured in Render env, try multiple Gemini models with logging
   const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
   if (geminiKey) {
-    const geminiModels = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"];
+    const geminiModels = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"];
     const payload = {
       system_instruction: {
         parts: [{ text: "You are Zyntra AI, a smart, helpful, friendly AI assistant inside Zyntra Bot on Telegram. Reply clearly in the user's language (Hindi, Hinglish, or English). Keep answers accurate, concise, and useful." }]
