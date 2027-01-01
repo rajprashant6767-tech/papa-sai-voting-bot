@@ -650,7 +650,8 @@ const BUTTONS = {
     switchChannel: "🔄 Switch Channel",
     redeemPromo: "🎟️ Redeem Promo",
     refer: "🎁 Refer & Earn (₹2)",
-    tools: "🛠️ Tools"
+    tools: "🛠️ Tools",
+    videoDl: "🎬 Video Downloader"
   },
 
   admin: {
@@ -719,7 +720,8 @@ function userKeyboard() {
     [b.balance, b.profile],
     [b.addDeposit, b.withdraw],
     [b.walletHistory, b.redeemPromo],
-    [b.refer, b.tools]
+    [b.refer, b.tools],
+    [b.videoDl]
   ]).resize();
 }
 
@@ -743,7 +745,8 @@ function channelUserDashboardKeyboard(isAdminUser = false, isOwnerUser = false) 
     [b.balance, b.profile],
     [b.addDeposit, b.withdraw],
     [b.walletHistory, b.redeemPromo],
-    [b.refer, b.tools]
+    [b.refer, b.tools],
+    [b.videoDl]
   ];
 
   if (isAdminUser) rows.push(["🛡️ Admin Panel"]);
@@ -2210,7 +2213,8 @@ const DEFAULT_TOOLS = [
   { tool_key: "emi_calc", tool_name: "EMI Calculator", description: "Loan amount, rate % aur months se EMI nikalein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
   { tool_key: "gst_calc", tool_name: "GST Calculator", description: "Amount aur GST% se net, tax aur total nikalein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
   { tool_key: "random_pick", tool_name: "Random Picker / Toss", description: "Options se random pick ya coin toss", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
-  { tool_key: "tg_id", tool_name: "My Telegram Info", description: "Apna Telegram ID, username aur profile info dekhein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 }
+  { tool_key: "tg_id", tool_name: "My Telegram Info", description: "Apna Telegram ID, username aur profile info dekhein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "video_dl", tool_name: "Video Downloader", description: "YouTube, Instagram, TeraBox, DiskWala ya koi bhi direct video link", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 }
 ];
 
 const toolsConfigCache = new Map(DEFAULT_TOOLS.map(t => [t.tool_key, { ...t }]));
@@ -2394,7 +2398,8 @@ function toolPromptText(t) {
     emi_calc: "Format: `LoanAmount InterestRate% Months` (example: `500000 10.5 36`):",
     gst_calc: "Format: `Amount GST%` (example: `1000 18`):",
     random_pick: "Comma-separated options bhejein (example: `Option1, Option2, Option3`) ya `toss` likhein:",
-    tg_id: "Aapka info neeche hai!"
+    tg_id: "Aapka info neeche hai!",
+    video_dl: "Koi bhi video link bhejein (YouTube, Instagram, TeraBox, DiskWala ya direct .mp4 link):"
   };
   return `🛠️ <b>${contestHtml(t.tool_name)}</b>\n\n${prompts[t.tool_key] || "Input bhejein:"}\n\nCancel: /cancel`;
 }
@@ -2517,6 +2522,89 @@ async function processToolInput(ctx, session, text) {
   }
 
   try {
+    if (toolKey === "video_dl") {
+      const url = text.trim();
+      if (!/^https?:\/\/\S+$/i.test(url)) {
+        return ctx.reply("❌ Valid link bhejein (http:// ya https:// ke saath).");
+      }
+      const waitMsg = await ctx.reply("⏳ Video link fetch ho raha hai...");
+      try {
+        // 1. Direct MP4/video link
+        if (/\.(mp4|mov|m4v|webm)(\?.*)?$/i.test(url)) {
+          await ctx.replyWithVideo(url, { caption: "✅ Direct Video" }).catch(async () => {
+            await ctx.reply(`▶️ <b>Direct Video Link:</b>\n${contestHtml(url)}`, { parse_mode: "HTML" });
+          });
+          return;
+        }
+
+        // 2. TeraBox link via multi-API fallback scrapers
+        if (/terabox|1024terabox|teraboxapp|teraboxlink|nephobox|mirrobox/i.test(url)) {
+          let directUrl = null;
+          const apis = [
+            `https://terabox-dl.qtcloud.workers.dev/api/get-download?link=${encodeURIComponent(url)}`,
+            `https://wdzone-terabox-api.vercel.app/api?url=${encodeURIComponent(url)}`
+          ];
+          for (const api of apis) {
+            try {
+              const r = await fetch(api, { headers: { "User-Agent": "Mozilla/5.0" } });
+              if (!r.ok) continue;
+              const j = await r.json();
+              const found = j?.dlink || j?.download_link || j?.url || j?.list?.[0]?.dlink || j?.["🔗 Direct Link"];
+              if (found && /^https?:\/\//i.test(found)) {
+                directUrl = found;
+                break;
+              }
+            } catch (_) {}
+          }
+          if (directUrl) {
+            await ctx.replyWithVideo(directUrl, { caption: "✅ TeraBox Direct Video" }).catch(async () => {
+              await ctx.reply(`▶️ <b>TeraBox Direct Download Link:</b>\n${contestHtml(directUrl)}`, {
+                parse_mode: "HTML",
+                ...Markup.inlineKeyboard([[Markup.button.url("▶️ Watch / Download Video", directUrl)]])
+              });
+            });
+            return;
+          }
+        }
+
+        // 3. YouTube / Instagram / General social links via Cobalt API
+        try {
+          const cobaltResp = await fetch("https://api.cobalt.tools/", {
+            method: "POST",
+            headers: {
+              "Accept": "application/json",
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ url })
+          });
+          if (cobaltResp.ok) {
+            const data = await cobaltResp.json();
+            const mediaUrl = data?.url || data?.picker?.[0]?.url;
+            if (mediaUrl && /^https?:\/\//i.test(mediaUrl)) {
+              await ctx.replyWithVideo(mediaUrl, { caption: "✅ Direct Video" }).catch(async () => {
+                await ctx.reply(`▶️ <b>Direct Video Link:</b>\n${contestHtml(mediaUrl)}`, {
+                  parse_mode: "HTML",
+                  ...Markup.inlineKeyboard([[Markup.button.url("▶️ Watch / Download Video", mediaUrl)]])
+                });
+              });
+              return;
+            }
+          }
+        } catch (_) {}
+
+        // Fallback if third-party scraper API is rate-limited / unsupported (e.g. DiskWala)
+        return ctx.reply(
+          `⚠️ <b>Is link ka direct stream abhi auto-extract nahi ho paaya.</b>\n\n` +
+          `🔗 Original Link:\n${contestHtml(url)}\n\n` +
+          `<i>Note: YouTube/Instagram/TeraBox ke public links zyada tar kaam karte hain; private ya rate-limited links (jaise DiskWala) kabhi-kabhi third-party API se direct fetch nahi hote.</i>`,
+          { parse_mode: "HTML" }
+        );
+      } finally {
+        if (waitMsg?.message_id) {
+          await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
+        }
+      }
+    }
     if (toolKey === "qr_gen") {
       const buf = await QRCode.toBuffer(text.slice(0, 1000), { type: "png", width: 600, margin: 2 });
       return ctx.replyWithPhoto({ source: buf }, { caption: `✅ QR Code ready for:\n${safeSlice(text, 200)}` });
@@ -5100,6 +5188,10 @@ bot.on("text", async ctx => {
     session = getSession(ctx);
   }
 
+  if (session && session.action === "tool_input") {
+    return processToolInput(ctx, session, text);
+  }
+
   if (session) {
     const adminSession = Boolean(session.admin && session.channel) &&
       await isChannelPaymentAdmin(uid, session.channel.id).catch(() => false);
@@ -6058,6 +6150,10 @@ bot.on("text", async ctx => {
   if (key === "Check Balance") return showWalletBalance(ctx, active?.channel);
   if (key.startsWith("Refer & Earn")) return showReferMenu(ctx);
   if (key === "Tools") return showToolsMenu(ctx);
+  if (key === "Video Downloader") {
+    setSession(ctx, { action: "tool_input", toolKey: "video_dl", channel: active?.channel || null, admin: Boolean(active?.admin) });
+    return ctx.reply("🎬 <b>VIDEO DOWNLOADER</b>\n\nKoi bhi link bhejein (YouTube, Instagram, TeraBox, DiskWala ya direct .mp4):\n\nCancel: /cancel", { parse_mode: "HTML" });
+  }
   if (key === "Wallet History") return showWalletHistory(ctx, active?.channel);
   if (key === "Redeem Promo") {
     if (!active?.channel) return ctx.reply("Pehle channel select karein.");
