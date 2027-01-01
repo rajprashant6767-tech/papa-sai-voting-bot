@@ -2905,27 +2905,51 @@ async function askZyntraAi(uid, prompt) {
 
   let replyText = null;
 
-  // 1. If GEMINI_API_KEY is configured in Render env, use Gemini API
-  if (process.env.GEMINI_API_KEY) {
-    try {
-      const r = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: messages.filter(m => m.role !== "system").map(m => ({
-              role: m.role === "assistant" ? "model" : "user",
-              parts: [{ text: m.content }]
-            }))
-          })
+  // 1. If GEMINI_API_KEY is configured in Render env, try multiple Gemini models with logging
+  const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (geminiKey) {
+    const geminiModels = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"];
+    const payload = {
+      system_instruction: {
+        parts: [{ text: "You are Zyntra AI, a smart, helpful, friendly AI assistant inside Zyntra Bot on Telegram. Reply clearly in the user's language (Hindi, Hinglish, or English). Keep answers accurate, concise, and useful." }]
+      },
+      contents: messages.filter(m => m.role !== "system").map(m => ({
+        role: m.role === "assistant" ? "model" : "user",
+        parts: [{ text: m.content }]
+      }))
+    };
+
+    for (const model of geminiModels) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 20000);
+        const r = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+          {
+            method: "POST",
+            signal: ctrl.signal,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          }
+        );
+        clearTimeout(timer);
+        if (r.ok) {
+          const j = await r.json();
+          const text = j?.candidates?.[0]?.content?.parts?.[0]?.text || null;
+          if (text) {
+            replyText = text;
+            break;
+          }
+        } else {
+          const errBody = await r.text().catch(() => "");
+          console.error(`Zyntra AI Gemini (${model}) HTTP ${r.status}:`, errBody.slice(0, 300));
         }
-      );
-      if (r.ok) {
-        const j = await r.json();
-        replyText = j?.candidates?.[0]?.content?.parts?.[0]?.text || null;
+      } catch (e) {
+        console.error(`Zyntra AI Gemini (${model}) error:`, e?.message || e);
       }
-    } catch (_) {}
+    }
+  } else {
+    console.warn("Zyntra AI: GEMINI_API_KEY env variable is not set.");
   }
 
   // 2. Fallback: Free Pollinations OpenAI-compatible endpoint (no API key needed)
@@ -2943,8 +2967,12 @@ async function askZyntraAi(uid, prompt) {
       if (r.ok) {
         const j = await r.json();
         replyText = j?.choices?.[0]?.message?.content || null;
+      } else {
+        console.error(`Zyntra AI Pollinations POST HTTP ${r.status}`);
       }
-    } catch (_) {}
+    } catch (e) {
+      console.error("Zyntra AI Pollinations POST error:", e?.message || e);
+    }
   }
 
   // 3. Secondary free GET fallback
@@ -2958,7 +2986,9 @@ async function askZyntraAi(uid, prompt) {
         const txt = (await r.text()).trim();
         if (txt) replyText = txt;
       }
-    } catch (_) {}
+    } catch (e) {
+      console.error("Zyntra AI Pollinations GET error:", e?.message || e);
+    }
   }
 
   if (replyText) {
