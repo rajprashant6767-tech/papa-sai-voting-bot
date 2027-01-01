@@ -2532,39 +2532,131 @@ async function processToolInput(ctx, session, text) {
         // 1. Direct MP4/video link
         if (/\.(mp4|mov|m4v|webm)(\?.*)?$/i.test(url)) {
           await ctx.replyWithVideo(url, { caption: "✅ Direct Video" }).catch(async () => {
-            await ctx.reply(`▶️ <b>Direct Video Link:</b>\n${contestHtml(url)}`, { parse_mode: "HTML" });
+            await ctx.reply(`▶️ <b>Direct Video Link:</b>\n${contestHtml(url)}`, {
+              parse_mode: "HTML",
+              ...Markup.inlineKeyboard([[Markup.button.url("▶️ Watch / Download", url)]])
+            });
           });
           return;
         }
 
-        // 2. TeraBox link via multi-API fallback scrapers
-        if (/terabox|1024terabox|teraboxapp|teraboxlink|nephobox|mirrobox/i.test(url)) {
+        // 2. TeraBox link: multi-domain normalization + expanded fallback scraper APIs
+        if (/terabox|1024terabox|teraboxapp|teraboxlink|nephobox|mirrobox|terasharelink|1024tera|freeterabox/i.test(url)) {
+          const normalizedUrl = url
+            .replace(/https?:\/\/(?:www\.)?(teraboxlink\.com|teraboxapp\.com|1024terabox\.com|terabox\.app|nephobox\.com|mirrobox\.com|terasharelink\.com|freeterabox\.com)/i, "https://www.terabox.app");
+          const sMatch = url.match(/\/s\/([A-Za-z0-9_-]+)/);
+          const surl = sMatch ? sMatch[1] : null;
+
+          const urlsToTry = [...new Set([normalizedUrl, url])];
           let directUrl = null;
-          const apis = [
-            `https://terabox-dl.qtcloud.workers.dev/api/get-download?link=${encodeURIComponent(url)}`,
-            `https://wdzone-terabox-api.vercel.app/api?url=${encodeURIComponent(url)}`
-          ];
-          for (const api of apis) {
+          let streamUrl = null;
+          let fileName = "TeraBox Video";
+
+          const fetchJsonWithTimeout = async (apiUrl, timeoutMs = 10000) => {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
             try {
-              const r = await fetch(api, { headers: { "User-Agent": "Mozilla/5.0" } });
-              if (!r.ok) continue;
-              const j = await r.json();
-              const found = j?.dlink || j?.download_link || j?.url || j?.list?.[0]?.dlink || j?.["🔗 Direct Link"];
-              if (found && /^https?:\/\//i.test(found)) {
-                directUrl = found;
-                break;
-              }
-            } catch (_) {}
-          }
-          if (directUrl) {
-            await ctx.replyWithVideo(directUrl, { caption: "✅ TeraBox Direct Video" }).catch(async () => {
-              await ctx.reply(`▶️ <b>TeraBox Direct Download Link:</b>\n${contestHtml(directUrl)}`, {
-                parse_mode: "HTML",
-                ...Markup.inlineKeyboard([[Markup.button.url("▶️ Watch / Download Video", directUrl)]])
+              const r = await fetch(apiUrl, {
+                signal: ctrl.signal,
+                headers: {
+                  "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+                  "Accept": "application/json"
+                }
               });
+              if (!r.ok) return null;
+              return await r.json();
+            } catch (_) {
+              return null;
+            } finally {
+              clearTimeout(timer);
+            }
+          };
+
+          const extractLinks = (j) => {
+            if (!j || typeof j !== "object") return;
+            const dlink =
+              j.dlink ||
+              j.download_link ||
+              j.direct_link ||
+              j.downloadUrl ||
+              j.download_url ||
+              j.url ||
+              j["🔗 Direct Link"] ||
+              j.list?.[0]?.dlink ||
+              j.list?.[0]?.download_link ||
+              j.data?.dlink ||
+              j.data?.download_link ||
+              j.data?.url ||
+              j.data?.list?.[0]?.dlink;
+            const sLink =
+              j.stream_url ||
+              j.streaming_url ||
+              j.play_url ||
+              j.fast_url ||
+              j.list?.[0]?.stream_url ||
+              j.data?.stream_url ||
+              j.data?.streaming_url;
+            const name =
+              j.file_name ||
+              j.filename ||
+              j.name ||
+              j["📄 File Name"] ||
+              j.list?.[0]?.server_filename ||
+              j.list?.[0]?.filename ||
+              j.data?.file_name;
+            if (name) fileName = String(name);
+            if (!directUrl && dlink && /^https?:\/\//i.test(String(dlink))) directUrl = String(dlink);
+            if (!streamUrl && sLink && /^https?:\/\//i.test(String(sLink))) streamUrl = String(sLink);
+          };
+
+          const apiCandidates = [];
+          for (const u of urlsToTry) {
+            apiCandidates.push(`https://terabox-dl.qtcloud.workers.dev/api/get-download?link=${encodeURIComponent(u)}`);
+            apiCandidates.push(`https://wdzone-terabox-api.vercel.app/api?url=${encodeURIComponent(u)}`);
+            apiCandidates.push(`https://terabox.udayscriptsx.workers.dev/?url=${encodeURIComponent(u)}`);
+            apiCandidates.push(`https://tera.ronok.workers.dev/?url=${encodeURIComponent(u)}`);
+          }
+          if (surl) {
+            apiCandidates.push(`https://terabox-api.mr-coder.workers.dev/api/get-info?shorturl=${encodeURIComponent(surl)}`);
+          }
+
+          for (const api of apiCandidates) {
+            const j = await fetchJsonWithTimeout(api);
+            extractLinks(j);
+            if (directUrl || streamUrl) break;
+          }
+
+          const bestLink = directUrl || streamUrl;
+          if (bestLink) {
+            const btns = [];
+            if (directUrl) btns.push([Markup.button.url("⬇️ Direct Download Video", directUrl)]);
+            if (streamUrl && streamUrl !== directUrl) btns.push([Markup.button.url("▶️ Direct Stream / Watch", streamUrl)]);
+            await ctx.replyWithVideo(bestLink, { caption: `✅ ${safeSlice(fileName, 120)}` }).catch(async () => {
+              await ctx.reply(
+                `🎬 <b>${contestHtml(fileName)}</b>\n\n` +
+                `Telegram 50MB direct upload limit ya hotlink block ki wajah se video yahan seedha play nahi ho paaya, lekin direct link ready hai:`,
+                {
+                  parse_mode: "HTML",
+                  ...Markup.inlineKeyboard(btns)
+                }
+              );
             });
             return;
           }
+
+          // Clean online player fallback buttons if all free scraper APIs are currently rate-limited
+          const fallbackButtons = [
+            [Markup.button.url("▶️ Play Online (TeraBox Player)", `https://www.teraboxplayer.in/?url=${encodeURIComponent(normalizedUrl)}`)],
+            [Markup.button.url("⬇️ Download via 1024Tera", `https://1024teradownloader.com/?url=${encodeURIComponent(normalizedUrl)}`)]
+          ];
+          return ctx.reply(
+            `⚠️ <b>Free TeraBox scraper APIs abhi rate-limited/down hain.</b>\n\n` +
+            `Neeche buttons se aap is video ko bina app ke seedha <b>online play ya download</b> kar sakte hain:`,
+            {
+              parse_mode: "HTML",
+              ...Markup.inlineKeyboard(fallbackButtons)
+            }
+          );
         }
 
         // 3. YouTube / Instagram / General social links via Cobalt API
@@ -2592,11 +2684,10 @@ async function processToolInput(ctx, session, text) {
           }
         } catch (_) {}
 
-        // Fallback if third-party scraper API is rate-limited / unsupported (e.g. DiskWala)
         return ctx.reply(
           `⚠️ <b>Is link ka direct stream abhi auto-extract nahi ho paaya.</b>\n\n` +
           `🔗 Original Link:\n${contestHtml(url)}\n\n` +
-          `<i>Note: YouTube/Instagram/TeraBox ke public links zyada tar kaam karte hain; private ya rate-limited links (jaise DiskWala) kabhi-kabhi third-party API se direct fetch nahi hote.</i>`,
+          `<i>Note: Public links zyada tar kaam karte hain; private ya rate-limited links (jaise DiskWala) third-party API se direct fetch nahi hote.</i>`,
           { parse_mode: "HTML" }
         );
       } finally {
