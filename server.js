@@ -722,7 +722,8 @@ function userKeyboard() {
     [b.joinLiveBet, b.placeBet],
     [b.balance, b.addDeposit],
     [b.withdraw, b.walletHistory],
-    [b.profile, b.redeemPromo]
+    [b.hosting, b.profile],
+    [b.redeemPromo]
   ]).resize();
 }
 
@@ -747,7 +748,8 @@ function channelUserDashboardKeyboard(isAdminUser = false, isOwnerUser = false) 
     [b.joinLiveBet, b.placeBet],
     [b.balance, b.addDeposit],
     [b.withdraw, b.walletHistory],
-    [b.profile, b.redeemPromo]
+    [b.hosting, b.profile],
+    [b.redeemPromo]
   ];
 
   if (isAdminUser || isOwnerUser) {
@@ -2226,7 +2228,8 @@ const DEFAULT_TOOLS = [
   { tool_key: "gst_calc", tool_name: "GST Calculator", description: "Amount aur GST% se net, tax aur total nikalein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
   { tool_key: "random_pick", tool_name: "Random Picker / Toss", description: "Options se random pick ya coin toss", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
   { tool_key: "tg_id", tool_name: "My Telegram Info", description: "Apna Telegram ID, username aur profile info dekhein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
-  { tool_key: "video_dl", tool_name: "Video Downloader", description: "YouTube, Instagram, TeraBox, DiskWala ya koi bhi direct video link", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 }
+  { tool_key: "video_dl", tool_name: "Video Downloader", description: "YouTube, Instagram, TeraBox, DiskWala ya koi bhi direct video link", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "hosting", tool_name: "Hosting", description: "Bot / Mini App Hosting Service (Owner-managed billing)", is_enabled: true, is_premium: true, price: 49, billing_criteria: "monthly", free_limit: 0 }
 ];
 
 const toolsConfigCache = new Map(DEFAULT_TOOLS.map(t => [t.tool_key, { ...t }]));
@@ -2892,6 +2895,155 @@ bot.action(/^otool_freelimit:([a-z0-9_]+)$/, async ctx => {
 });
 // ---------------- END ALL-IN-ONE TOOLS SECTION ----------------
 
+// ---------------- HOSTING + BILLING + AUTO-EXPIRY NOTIFICATIONS ----------------
+async function getUserHostings(telegramId) {
+  try {
+    return await supabaseTable(
+      `zyntra_hosting_plans?select=*&telegram_id=eq.${encodeURIComponent(String(telegramId))}&order=created_at.desc&limit=5`
+    ) || [];
+  } catch {
+    return [];
+  }
+}
+
+async function showHostingMenu(ctx) {
+  const uid = String(ctx.from.id);
+  const cfg = await getToolConfig("hosting");
+  if (!cfg || !cfg.is_enabled) {
+    return ctx.reply("🔴 <b>Hosting service abhi OFF hai.</b>", { parse_mode: "HTML" });
+  }
+
+  const bal = await getUserDualBalances(uid);
+  const access = await getUserToolAccess(uid, "hosting");
+  const expiresAt = access?.expires_at ? new Date(access.expires_at).getTime() : 0;
+  const isLifetime = Boolean(access?.lifetime_unlocked);
+  const hasActive = isLifetime || expiresAt > Date.now();
+
+  const price = Number(cfg.price || 0);
+  const criteria = cfg.billing_criteria || "free";
+  const isPaid = Boolean(cfg.is_premium && price > 0);
+
+  let statusLine = "⚪ <b>Status:</b> Inactive (Plan activate nahi hai)";
+  if (hasActive) {
+    statusLine = isLifetime
+      ? "🟢 <b>Status:</b> Active (Lifetime)"
+      : `🟢 <b>Status:</b> Active (Valid till: ${formatDate(access.expires_at)})`;
+  }
+
+  const buttons = [];
+  if (isPaid && !hasActive && !isOwner(ctx)) {
+    buttons.push([
+      Markup.button.callback(`🚀 Activate Hosting (₹${price.toFixed(2)} · ${criteriaLabel(criteria)})`, "host_buy_dynamic")
+    ]);
+  } else if (hasActive || !isPaid || isOwner(ctx)) {
+    buttons.push([Markup.button.callback("🔄 Refresh Hosting Status", "host_menu_refresh")]);
+  }
+  buttons.push([Markup.button.callback("🔄 Refresh", "host_menu_refresh")]);
+
+  return ctx.reply(
+    `🌐 <b>ZYNTRA HOSTING</b>\n\n` +
+    `${statusLine}\n` +
+    `💰 <b>Price:</b> ${isPaid ? `₹${price.toFixed(2)} (${criteriaLabel(criteria)})` : "🟢 Free"}\n` +
+    `💵 <b>Aapka Wallet:</b> ₹${bal.total.toFixed(2)} (🟡 ₹${bal.deposit.toFixed(2)} + 🟢 ₹${bal.winning.toFixed(2)})\n\n` +
+    `<i>⚙️ Price aur billing cycle Owner Panel → 🧰 Manage Tools → Hosting se control hota hai. Plan expire hone par service automatically band ho jayegi aur bot mein notification jayega.</i>`,
+    { parse_mode: "HTML", ...Markup.inlineKeyboard(buttons) }
+  );
+}
+
+bot.action("host_menu_refresh", async ctx => {
+  await ctx.answerCbQuery("Refreshing...");
+  return showHostingMenu(ctx);
+});
+
+bot.action("host_buy_dynamic", async ctx => {
+  const cfg = await getToolConfig("hosting");
+  if (!cfg || !cfg.is_enabled) {
+    return ctx.answerCbQuery("Hosting service abhi OFF hai.", { show_alert: true });
+  }
+  const uid = String(ctx.from.id);
+  const price = Number(cfg.price || 0);
+  const criteria = cfg.billing_criteria || "monthly";
+  const session = getSession(ctx);
+  const cid = Number(session?.channel?.id || 0);
+
+  const deduction = await deductDualWalletForEntry(
+    uid,
+    cid,
+    price,
+    "hosting_purchase",
+    `Hosting (${criteriaLabel(criteria)})`
+  );
+  if (!deduction.ok) {
+    return ctx.answerCbQuery(
+      `Balance kam hai! Required ₹${price.toFixed(2)}, Total ₹${deduction.balance.total.toFixed(2)}`,
+      { show_alert: true }
+    );
+  }
+
+  let expiresAt = null;
+  let lifetimeUnlocked = false;
+  if (criteria === "daily") expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  else if (criteria === "monthly") expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  else if (criteria === "lifetime") lifetimeUnlocked = true;
+
+  await upsertUserToolAccess(uid, "hosting", {
+    usage_count: 0,
+    expires_at: expiresAt,
+    lifetime_unlocked: lifetimeUnlocked
+  });
+
+  await ctx.answerCbQuery("✅ Hosting activated!");
+  return ctx.reply(
+    `✅ <b>HOSTING ACTIVATED!</b>\n\n` +
+    `🌐 Service: <b>Hosting</b>\n` +
+    `💰 Paid: <b>₹${price.toFixed(2)}</b> (New Balance: ₹${deduction.balance.total.toFixed(2)})\n` +
+    `📅 Plan: <b>${criteriaLabel(criteria)}</b>\n` +
+    (expiresAt ? `⏳ Valid Till: <b>${formatDate(expiresAt)}</b>\n\n` : "\n") +
+    `<i>Plan expire hone par service automatically band ho jayegi aur aapko bot mein notification mil jayega.</i>`,
+    { parse_mode: "HTML" }
+  );
+});
+
+let planExpirySweepRunning = false;
+async function processDuePlanExpiries() {
+  if (planExpirySweepRunning) return;
+  planExpirySweepRunning = true;
+  try {
+    const nowIso = encodeURIComponent(new Date().toISOString());
+
+    // Auto-expire monthly/daily Tools AND Hosting via unified zyntra_tool_access
+    const expiredRows = await supabaseTable(
+      `zyntra_tool_access?select=*&and=(expires_at.not.is.null,expires_at.lte.${nowIso})`
+    ).catch(() => []);
+
+    for (const row of expiredRows || []) {
+      const t = await getToolConfig(row.tool_key).catch(() => null);
+      const itemName = t?.tool_name || row.tool_key;
+      const isHosting = row.tool_key === "hosting";
+
+      await supabaseTable(
+        `zyntra_tool_access?telegram_id=eq.${encodeURIComponent(row.telegram_id)}&tool_key=eq.${encodeURIComponent(row.tool_key)}`,
+        { method: "PATCH", body: { expires_at: null, lifetime_unlocked: false, updated_at: new Date().toISOString() } }
+      ).catch(() => {});
+
+      await bot.telegram.sendMessage(
+        row.telegram_id,
+        `⚠️ <b>Monthly Plan Expired</b>\n\n` +
+        `${isHosting ? "🌐" : "🛠️"} Service: <b>${contestHtml(itemName)}</b>\n` +
+        `📌 Aapka plan expire ho chuka hai aur service automatically band kar di gayi hai.\n\n` +
+        `<i>Dobara start karne ke liye ${isHosting ? "<b>🌐 Hosting</b>" : "<b>🛠️ Tools</b>"} mein jakar renew karein.</i>`,
+        { parse_mode: "HTML" }
+      ).catch(() => {});
+    }
+  } catch (e) {
+    console.error("Plan expiry sweep error:", e?.message || e);
+  } finally {
+    planExpirySweepRunning = false;
+  }
+}
+// ---------------- END HOSTING + BILLING + AUTO-EXPIRY NOTIFICATIONS ----------------
+
+
 // ---------------- ZYNTRA AI ASSISTANT ----------------
 const zyntraAiHistory = new Map(); // uid -> [{ role, content }]
 
@@ -2901,34 +3053,72 @@ Formatting rules (VERY IMPORTANT — Telegram HTML safe):
 - Use **bold** for headings and key terms.
 - Use clean bullet points (•) instead of long paragraphs.
 - NEVER use Markdown headings like "### " or horizontal rules "---" or raw asterisks for bullets.
+- NEVER use LaTeX math syntax like $, $$, \\rightarrow, \\text{}, subscripts like H_2O or superscripts like x^2. Write plain readable symbols instead: →, ⇌, H₂O, CO₂, FeSO₄, Ca(OH)₂, ×, ÷, ², ³.
 - Mirror the user's language (Hindi in Devanagari, Hinglish in Roman letters, or English).
 - Keep answers direct, helpful, and concise.`;
 
+function convertLatexToPlainUnicode(input) {
+  let s = String(input || "");
+  // Strip $$...$$ and $...$ math delimiters
+  s = s.replace(/\$\$([\s\S]*?)\$\$/g, "$1");
+  s = s.replace(/\$([^$\n]+?)\$/g, "$1");
+  // Common LaTeX arrows and symbols
+  const symMap = [
+    [/\\rightarrow|\\to\b/g, "→"],
+    [/\\leftarrow/g, "←"],
+    [/\\leftrightarrow/g, "↔"],
+    [/\\rightleftharpoons|\\leftrightharpoons/g, "⇌"],
+    [/\\Rightarrow/g, "⇒"],
+    [/\\times/g, "×"],
+    [/\\div/g, "÷"],
+    [/\\pm/g, "±"],
+    [/\\neq/g, "≠"],
+    [/\\leq|\\le\b/g, "≤"],
+    [/\\geq|\\ge\b/g, "≥"],
+    [/\\approx/g, "≈"],
+    [/\\degree|\^\\circ/g, "°"],
+    [/\\Delta/g, "Δ"],
+    [/\\pi/g, "π"],
+    [/\\theta/g, "θ"],
+    [/\\alpha/g, "α"],
+    [/\\beta/g, "β"],
+    [/\\gamma/g, "γ"],
+    [/\\omega/g, "ω"],
+    [/\\infty/g, "∞"],
+    [/\\sqrt\{([^}]+)\}/g, "√($1)"],
+    [/\\frac\{([^}]+)\}\{([^}]+)\}/g, "($1/$2)"],
+    [/\\(?:text|mathrm|mathbf|mathit|textbf)\{([^}]+)\}/g, "$1"]
+  ];
+  for (const [re, rep] of symMap) s = s.replace(re, rep);
+
+  // Convert subscripts like _2 or _{2} to Unicode subscript digits
+  const subDigits = { "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉", "+": "₊", "-": "₋" };
+  s = s.replace(/_\{([0-9+-]+)\}/g, (_, g) => Array.from(g).map(c => subDigits[c] || c).join(""));
+  s = s.replace(/([A-Za-z0-9\)\]])_([0-9]+)/g, (_, p, g) => p + Array.from(g).map(c => subDigits[c] || c).join(""));
+
+  // Convert superscripts like ^2 or ^{2} to Unicode superscript digits
+  const supDigits = { "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", "+": "⁺", "-": "⁻" };
+  s = s.replace(/\^\{([0-9+-]+)\}/g, (_, g) => Array.from(g).map(c => supDigits[c] || c).join(""));
+  s = s.replace(/([A-Za-z0-9\)\]])\^([0-9]+)/g, (_, p, g) => p + Array.from(g).map(c => supDigits[c] || c).join(""));
+
+  return s;
+}
+
 function formatAiReplyForTelegramHtml(rawText) {
-  let s = String(rawText || "").trim();
-  // Remove markdown horizontal rules like --- or ***
-  s = s.replace(/^\s*[-*_]{3,}\s*$/gm, "");
-  // Convert markdown headings (### Title, ## Title, # Title) to bold lines
-  s = s.replace(/^\s{0,3}#{1,6}\s+(.+)$/gm, "\n<b>$1</b>");
-  // Convert markdown bullets (* item or - item) to clean bullet dot
-  s = s.replace(/^(\s*)[*-]\s+/gm, "$1• ");
-  // Escape HTML special chars first (except we'll handle our own tags carefully)
-  // Better approach: strip our temporary <b></b> markers? No, escape first before converting!
-  let text = String(rawText || "").trim();
+  let text = convertLatexToPlainUnicode(String(rawText || "").trim());
   text = text.replace(/^\s*[-*_]{3,}\s*$/gm, "");
   text = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   // Convert headings ### Title -> <b>Title</b>
   text = text.replace(/^\s{0,3}#{1,6}\s+(.+)$/gm, "<b>$1</b>");
   // Convert **bold** -> <b>bold</b>
   text = text.replace(/\*\*([^*]+?)\*\*/g, "<b>$1</b>");
-  // Convert *italic* -> <i>italic</i> (avoid matching bullet start)
+  // Convert *italic* -> <i>italic</i>
   text = text.replace(/(?<!\n|\s)\*([^*\n]+?)\*/g, "<i>$1</i>");
   text = text.replace(/(^|\s)\*([^*\s][^*\n]*?)\*/g, "$1<i>$2</i>");
   // Convert `code` -> <code>code</code>
   text = text.replace(/`([^`\n]+?)`/g, "<code>$1</code>");
   // Convert markdown bullets * item / - item -> • item
   text = text.replace(/^(\s*)[*-]\s+/gm, "$1• ");
-  // Clean up excessive blank lines
   text = text.replace(/\n{3,}/g, "\n\n").trim();
   return text;
 }
@@ -3002,7 +3192,7 @@ async function askZyntraAi(uid, prompt) {
     console.warn("Zyntra AI: GEMINI_API_KEY env variable is not set.");
   }
 
-  // 2. Fast Groq API fallback (Llama 3) when Gemini returns 503 / is busy
+  // 2. Fast Groq API fallback (Llama 3)
   const groqKey = (process.env.GROQ_API_KEY || "").trim();
   if (!replyText && groqKey) {
     try {
@@ -3064,6 +3254,124 @@ async function askZyntraAi(uid, prompt) {
   return replyText;
 }
 
+
+async function askZyntraAiMedia(uid, promptText, mediaBuffer, mimeType) {
+  const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!geminiKey) {
+    console.warn("Zyntra AI Media: GEMINI_API_KEY env variable is not set.");
+    return null;
+  }
+
+  const base64Data = mediaBuffer.toString("base64");
+  const geminiModels = ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
+  const payload = {
+    system_instruction: {
+      parts: [{ text: ZYNTRA_AI_SYSTEM_PROMPT }]
+    },
+    generationConfig: {
+      temperature: 0.7,
+      maxOutputTokens: 1024
+    },
+    contents: [{
+      role: "user",
+      parts: [
+        { inline_data: { mime_type: mimeType, data: base64Data } },
+        { text: promptText || "Is image/video ko dhyan se dekhein aur iske sawal/content ko clearly samjhayein aur solve karein." }
+      ]
+    }]
+  };
+
+  for (const model of geminiModels) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 25000);
+        const r = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+          {
+            method: "POST",
+            signal: ctrl.signal,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          }
+        );
+        clearTimeout(timer);
+        if (r.ok) {
+          const j = await r.json();
+          const text = j?.candidates?.[0]?.content?.parts?.[0]?.text || null;
+          if (text) {
+            const history = zyntraAiHistory.get(uid) || [];
+            history.push({ role: "user", content: `[Sent ${mimeType}] ${promptText}` });
+            history.push({ role: "assistant", content: text });
+            zyntraAiHistory.set(uid, history.slice(-6));
+            return text;
+          }
+        } else {
+          const errBody = await r.text().catch(() => "");
+          console.error(`Zyntra AI Media (${model}) attempt ${attempt} HTTP ${r.status}:`, errBody.slice(0, 200));
+          if (r.status === 503 && attempt === 1) {
+            await new Promise(res => setTimeout(res, 1200));
+            continue;
+          }
+        }
+      } catch (e) {
+        console.error(`Zyntra AI Media (${model}) attempt ${attempt} error:`, e?.message || e);
+      }
+      break;
+    }
+  }
+  return null;
+}
+
+async function processZyntraAiMedia(ctx, session, fileId, mimeType, captionText, fileSizeBytes = 0) {
+  const uid = String(ctx.from.id);
+  if (fileSizeBytes && fileSizeBytes > 15 * 1024 * 1024) {
+    await ctx.reply("⚠️ File 15MB se badi hai. Kripya chhota video (15MB se kam) ya clear screenshot bhejein.");
+    return true;
+  }
+
+  ctx.sendChatAction("typing").catch(() => {});
+  try {
+    const fileLink = await ctx.telegram.getFileLink(fileId);
+    const resp = await fetch(fileLink.href);
+    if (!resp.ok) throw new Error("MEDIA_DOWNLOAD_FAILED");
+    const buffer = Buffer.from(await resp.arrayBuffer());
+    if (buffer.length > 15 * 1024 * 1024) {
+      await ctx.reply("⚠️ File 15MB se badi hai. Kripya chhota video ya image bhejein.");
+      return true;
+    }
+
+    const answer = await askZyntraAiMedia(uid, captionText, buffer, mimeType);
+    if (!answer) {
+      await ctx.reply("⚠️ Abhi AI server busy hai ya ye media read nahi ho paaya. Thodi der baad dobara try karein.");
+      return true;
+    }
+
+    const cleanText = convertLatexToPlainUnicode(answer)
+      .replace(/^\s*[-*_]{3,}\s*$/gm, "")
+      .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+      .replace(/\*\*/g, "")
+      .replace(/^(\s*)[*-]\s+/gm, "$1• ")
+      .trim();
+
+    const formattedHtml = formatAiReplyForTelegramHtml(safeSlice(answer, 3700));
+    const aiMarkup = Markup.inlineKeyboard([
+      [Markup.button.callback("🗑️ Clear Chat", "zyntra_ai_clear"), Markup.button.callback("❌ Exit AI", "zyntra_ai_exit")]
+    ]);
+
+    await ctx.reply(`🤖 <b>Zyntra AI</b>\n\n${formattedHtml}`, {
+      parse_mode: "HTML",
+      ...aiMarkup
+    }).catch(async () => {
+      await ctx.reply(`🤖 Zyntra AI\n\n${safeSlice(cleanText, 3700)}`, aiMarkup);
+    });
+  } catch (e) {
+    console.error("processZyntraAiMedia error:", e?.message || e);
+    await ctx.reply("❌ Image/Video read karne mein dikkat aayi. Kripya clear photo ya chhota video bhejein.");
+  }
+  return true;
+}
+
 async function processZyntraAiChat(ctx, session, text) {
   const uid = String(ctx.from.id);
   const key = cleanButton(text);
@@ -3074,11 +3382,41 @@ async function processZyntraAiChat(ctx, session, text) {
     return false;
   }
 
-  // Fast typing indicator instead of slow send+delete wait message
-  ctx.sendChatAction("typing").catch(() => {});
+  // Check if user wants a generated IMAGE
+  const isImageRequest = /\b(generate|create|make|banao|draw|photo|image|pic|picture)\b/i.test(text) &&
+    /\b(image|photo|pic|picture|wallpaper|logo|drawing|poster|art|tasveer)\b/i.test(text);
+  if (isImageRequest) {
+    ctx.sendChatAction("upload_photo").catch(() => {});
+    const imgUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(text)}?width=1024&height=1024&nologo=true`;
+    const sent = await ctx.replyWithPhoto(imgUrl, { caption: `🎨 Generated by Zyntra AI\nPrompt: ${safeSlice(text, 150)}` }).then(() => true).catch(() => false);
+    if (sent) return true;
+  }
+
+  // Check if user wants a downloadable TXT / MD / CSV file
+  const wantsFile = /\b(pdf|txt|doc|file|zip|download)\b/i.test(text) && /\b(bana|banao|de|do|send|give|generate|create|export|download)\b/i.test(text);
+
+  ctx.sendChatAction(wantsFile ? "upload_document" : "typing").catch(() => {});
   const answer = await askZyntraAi(uid, text);
   if (!answer) {
     await ctx.reply("⚠️ Abhi AI server busy hai. Thodi der baad dobara try karein.");
+    return true;
+  }
+
+  const cleanText = convertLatexToPlainUnicode(answer)
+    .replace(/^\s*[-*_]{3,}\s*$/gm, "")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/\*\*/g, "")
+    .replace(/^(\s*)[*-]\s+/gm, "$1• ")
+    .trim();
+
+  if (wantsFile) {
+    const fname = `zyntra_ai_${Date.now()}.txt`;
+    await ctx.replyWithDocument(
+      { source: Buffer.from(cleanText, "utf8"), filename: fname },
+      { caption: `📄 <b>Zyntra AI File Ready</b>\n(${fname})`, parse_mode: "HTML" }
+    ).catch(async () => {
+      await ctx.reply(`📄 ${fname}\n\n${safeSlice(cleanText, 3700)}`);
+    });
     return true;
   }
 
@@ -3091,9 +3429,7 @@ async function processZyntraAiChat(ctx, session, text) {
     parse_mode: "HTML",
     ...aiMarkup
   }).catch(async () => {
-    // Clean plain-text fallback if any HTML tag fails
-    const plain = String(answer).replace(/^\s*[-*_]{3,}\s*$/gm, "").replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/\*\*/g, "").replace(/^(\s*)[*-]\s+/gm, "$1• ");
-    await ctx.reply(`🤖 Zyntra AI\n\n${safeSlice(plain, 3700)}`, aiMarkup);
+    await ctx.reply(`🤖 Zyntra AI\n\n${safeSlice(cleanText, 3700)}`, aiMarkup);
   });
   return true;
 }
@@ -5402,6 +5738,11 @@ bot.action(/^select_channel:(\d+)$/, async ctx => {
 bot.on('photo', async ctx => {
   const s=getSession(ctx);
   if(!s) return;
+  if(s.action==='zyntra_ai_chat') {
+    const p=ctx.message.photo[ctx.message.photo.length-1];
+    const caption=(ctx.message.caption || "").trim();
+    return processZyntraAiMedia(ctx, s, p.file_id, "image/jpeg", caption, p.file_size || 0);
+  }
   if(s.action==='scanner_upload_qr' && isOwner(ctx)) {
     const p=ctx.message.photo[ctx.message.photo.length-1];
     setSession(ctx,{action:'scanner_account_name',channel:s.channel,qr_file_id:p.file_id});
@@ -5417,6 +5758,27 @@ bot.on('photo', async ctx => {
   }
 });
 
+
+
+bot.on('video', async ctx => {
+  const s = getSession(ctx);
+  if (!s || s.action !== 'zyntra_ai_chat') return;
+  const v = ctx.message.video;
+  const caption = (ctx.message.caption || "").trim();
+  return processZyntraAiMedia(ctx, s, v.file_id, v.mime_type || "video/mp4", caption, v.file_size || 0);
+});
+
+bot.on('document', async ctx => {
+  const s = getSession(ctx);
+  if (!s || s.action !== 'zyntra_ai_chat') return;
+  const doc = ctx.message.document;
+  const mime = doc.mime_type || "";
+  if (mime.startsWith("image/") || mime.startsWith("video/") || mime === "application/pdf") {
+    const caption = (ctx.message.caption || "").trim();
+    return processZyntraAiMedia(ctx, s, doc.file_id, mime, caption, doc.file_size || 0);
+  }
+  return ctx.reply("⚠️ Abhi Zyntra AI sirf Image, Video aur PDF files ko read kar sakta hai.");
+});
 
 async function resolveUserActiveChannel(ctx, uid, session) {
   if (session?.channel) {
@@ -6440,6 +6802,7 @@ bot.on("text", async ctx => {
   if (key === "Check Balance") return showWalletBalance(ctx, active?.channel);
   if (key.startsWith("Refer & Earn")) return showReferMenu(ctx);
   if (key === "Tools") return showToolsMenu(ctx);
+  if (key === "Hosting") return showHostingMenu(ctx);
   if (key === "Zyntra AI") {
     setSession(ctx, { action: "zyntra_ai_chat", channel: active?.channel || null, admin: Boolean(active?.admin) });
     return ctx.reply(
@@ -6884,6 +7247,9 @@ const server = app.listen(PORT, async () => {
     const betExpiryTimer = setInterval(processDueBetGameExpiries, 60 * 1000);
     betExpiryTimer.unref?.();
     await processDueBetGameExpiries();
+    const planExpiryTimer = setInterval(processDuePlanExpiries, 60 * 1000);
+    planExpiryTimer.unref?.();
+    await processDuePlanExpiries();
 
   } catch (e) {
     console.error("Startup error:", e.message);
