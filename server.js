@@ -633,7 +633,8 @@ const BUTTONS = {
     payments: "💳 Payment Records",
     history: "📜 Broadcast History",
     deleteData: "🧹 Delete Data",
-    giveWinning: "🟢 Send Winning ₹"
+    giveWinning: "🟢 Send Winning ₹",
+    manageTools: "🧰 Manage Tools"
   },
 
   user: {
@@ -648,7 +649,8 @@ const BUTTONS = {
     walletHistory: "📜 Wallet History",
     switchChannel: "🔄 Switch Channel",
     redeemPromo: "🎟️ Redeem Promo",
-    refer: "🎁 Refer & Earn (₹2)"
+    refer: "🎁 Refer & Earn (₹2)",
+    tools: "🛠️ Tools"
   },
 
   admin: {
@@ -703,7 +705,7 @@ function ownerKeyboard() {
     [b.allUsers, b.payments],
     [b.history],
     [b.giveWinning],
-    [b.deleteData],
+    [b.manageTools, b.deleteData],
     ["↩️ Back to User Dashboard"]
   ]).resize();
 }
@@ -717,7 +719,7 @@ function userKeyboard() {
     [b.balance, b.profile],
     [b.addDeposit, b.withdraw],
     [b.walletHistory, b.redeemPromo],
-    [b.refer]
+    [b.refer, b.tools]
   ]).resize();
 }
 
@@ -741,7 +743,7 @@ function channelUserDashboardKeyboard(isAdminUser = false, isOwnerUser = false) 
     [b.balance, b.profile],
     [b.addDeposit, b.withdraw],
     [b.walletHistory, b.redeemPromo],
-    [b.refer]
+    [b.refer, b.tools]
   ];
 
   if (isAdminUser) rows.push(["🛡️ Admin Panel"]);
@@ -2192,6 +2194,552 @@ async function redeemChannelPromo(ctx,session,rawCode) {
   return ctx.reply(`🎉 Promo successfully redeemed!\n\nWallet credited: ₹${Number(result.reward_amount).toFixed(2)}\nNew balance: ₹${Number(result.new_balance).toFixed(2)}`);
 }
 /* ---------------- END CHANNEL PROMO REWARDS ---------------- */
+
+// ---------------- ALL-IN-ONE TOOLS SECTION + OWNER PRICING MANAGER ----------------
+const DEFAULT_TOOLS = [
+  { tool_key: "qr_gen", tool_name: "QR Code Generator", description: "Kisi bhi text ya link ka PNG QR code banayein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "pass_gen", tool_name: "Password Generator", description: "Strong random password generate karein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "text_case", tool_name: "Text Converter", description: "UPPER, lower, Title, Reverse aur word count", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "fancy_text", tool_name: "Fancy Fonts / Bio", description: "Stylish Telegram bio aur fonts banayein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "base64", tool_name: "Base64 Encode/Decode", description: "Text ko Base64 encode ya decode karein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "hash_gen", tool_name: "Hash Generator", description: "MD5, SHA-1 aur SHA-256 hash banayein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "url_encode", tool_name: "URL Encode/Decode", description: "Links aur query strings encode/decode karein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "calc", tool_name: "Smart Calculator", description: "Fast math expression calculation", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "unit_conv", tool_name: "Unit Converter", description: "km/miles, kg/lbs, C/F, cm/inch convert karein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "age_calc", tool_name: "Age Calculator", description: "DOB se exact age aur next birthday nikalein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "emi_calc", tool_name: "EMI Calculator", description: "Loan amount, rate % aur months se EMI nikalein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "gst_calc", tool_name: "GST Calculator", description: "Amount aur GST% se net, tax aur total nikalein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "random_pick", tool_name: "Random Picker / Toss", description: "Options se random pick ya coin toss", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 },
+  { tool_key: "tg_id", tool_name: "My Telegram Info", description: "Apna Telegram ID, username aur profile info dekhein", is_enabled: true, is_premium: false, price: 0, billing_criteria: "free", free_limit: 0 }
+];
+
+const toolsConfigCache = new Map(DEFAULT_TOOLS.map(t => [t.tool_key, { ...t }]));
+
+async function getAllToolsConfig() {
+  try {
+    const rows = await supabaseTable("zyntra_tools_config?select=*&order=tool_key.asc");
+    if (Array.isArray(rows) && rows.length > 0) {
+      for (const r of rows) {
+        if (toolsConfigCache.has(r.tool_key)) {
+          toolsConfigCache.set(r.tool_key, {
+            ...toolsConfigCache.get(r.tool_key),
+            ...r,
+            price: Number(r.price || 0),
+            free_limit: Number(r.free_limit || 0)
+          });
+        }
+      }
+    }
+  } catch (e) {
+    // Fallback to in-memory cache if SQL table not yet created
+  }
+  return DEFAULT_TOOLS.map(d => toolsConfigCache.get(d.tool_key) || d);
+}
+
+async function getToolConfig(toolKey) {
+  await getAllToolsConfig();
+  return toolsConfigCache.get(toolKey) || null;
+}
+
+async function saveToolConfig(toolKey, patch) {
+  const current = toolsConfigCache.get(toolKey) || DEFAULT_TOOLS.find(t => t.tool_key === toolKey);
+  if (!current) return null;
+  const updated = { ...current, ...patch, updated_at: new Date().toISOString() };
+  toolsConfigCache.set(toolKey, updated);
+  try {
+    await supabaseTable("zyntra_tools_config?on_conflict=tool_key", {
+      method: "POST",
+      prefer: "resolution=merge-duplicates,return=minimal",
+      body: [{
+        tool_key: updated.tool_key,
+        tool_name: updated.tool_name,
+        description: updated.description,
+        is_enabled: Boolean(updated.is_enabled),
+        is_premium: Boolean(updated.is_premium),
+        price: Number(updated.price || 0),
+        billing_criteria: updated.billing_criteria || "free",
+        free_limit: Number(updated.free_limit || 0),
+        updated_at: updated.updated_at
+      }]
+    });
+  } catch (e) {
+    console.warn("saveToolConfig DB skipped:", e?.message || e);
+  }
+  return updated;
+}
+
+async function getUserToolAccess(telegramId, toolKey) {
+  try {
+    const rows = await supabaseTable(
+      `zyntra_tool_access?select=*&telegram_id=eq.${encodeURIComponent(String(telegramId))}&tool_key=eq.${encodeURIComponent(toolKey)}&limit=1`
+    );
+    return rows?.[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function upsertUserToolAccess(telegramId, toolKey, patch) {
+  try {
+    await supabaseTable("zyntra_tool_access?on_conflict=telegram_id,tool_key", {
+      method: "POST",
+      prefer: "resolution=merge-duplicates,return=minimal",
+      body: [{
+        telegram_id: String(telegramId),
+        tool_key: toolKey,
+        ...patch,
+        updated_at: new Date().toISOString()
+      }]
+    });
+  } catch (e) {
+    console.warn("upsertUserToolAccess skipped:", e?.message || e);
+  }
+}
+
+function criteriaLabel(criteria) {
+  return {
+    free: "Free",
+    per_use: "Per Use",
+    daily: "24 Hours (Daily)",
+    monthly: "30 Days (Monthly)",
+    lifetime: "Lifetime"
+  }[criteria] || "Free";
+}
+
+function formatToolBadge(t) {
+  if (!t.is_enabled) return "🔴 OFF";
+  if (!t.is_premium || Number(t.price) <= 0) return "🟢 Free";
+  return `💎 ₹${Number(t.price).toFixed(0)} (${criteriaLabel(t.billing_criteria)})`;
+}
+
+async function showToolsMenu(ctx) {
+  const tools = await getAllToolsConfig();
+  const visible = tools.filter(t => t.is_enabled);
+  if (!visible.length) {
+    return ctx.reply("🛠️ Abhi koi tool enabled nahi hai. Thodi der baad try karein.");
+  }
+  const rows = [];
+  for (let i = 0; i < visible.length; i += 2) {
+    const chunk = visible.slice(i, i + 2).map(t => {
+      const icon = t.is_premium && Number(t.price) > 0 ? "💎" : "🛠️";
+      return Markup.button.callback(safeSlice(`${icon} ${t.tool_name}`, 30), `tool_open:${t.tool_key}`);
+    });
+    rows.push(chunk);
+  }
+  const body = visible.map((t, i) => `${i + 1}. <b>${contestHtml(t.tool_name)}</b> — ${formatToolBadge(t)}\n   <i>${contestHtml(t.description)}</i>`).join("\n\n");
+  return ctx.reply(
+    `🛠️ <b>ALL-IN-ONE TOOLS</b>\n\n` +
+    `Jo tool use karna hai us par click karein:\n\n` +
+    `${body}`,
+    { parse_mode: "HTML", ...Markup.inlineKeyboard(rows) }
+  );
+}
+
+async function showOwnerToolsManager(ctx) {
+  if (!isOwner(ctx)) return ctx.reply("Owner only.");
+  const tools = await getAllToolsConfig();
+  const rows = [];
+  for (let i = 0; i < tools.length; i += 2) {
+    rows.push(tools.slice(i, i + 2).map(t =>
+      Markup.button.callback(safeSlice(`${t.is_enabled ? (t.is_premium && Number(t.price) > 0 ? "💎" : "🟢") : "🔴"} ${t.tool_name}`, 30), `owner_tool_edit:${t.tool_key}`)
+    ));
+  }
+  return ctx.reply(
+    `🧰 <b>MANAGE TOOLS (OWNER PANEL)</b>\n\n` +
+    `Kisi bhi tool par click karke uska <b>Price (₹)</b>, <b>Free/Premium</b>, <b>ON/OFF</b>, <b>Billing Criteria</b> aur <b>Free Trial Limit</b> set karein:`,
+    { parse_mode: "HTML", ...Markup.inlineKeyboard(rows) }
+  );
+}
+
+async function showOwnerToolDetail(ctx, toolKey) {
+  const t = await getToolConfig(toolKey);
+  if (!t) return ctx.reply("Tool nahi mila.", ownerKeyboard());
+  const msg =
+    `🧰 <b>TOOL SETTINGS: ${contestHtml(t.tool_name)}</b>\n\n` +
+    `📌 Status: <b>${t.is_enabled ? "🟢 ON" : "🔴 OFF"}</b>\n` +
+    `💎 Type: <b>${t.is_premium ? "Premium (Paid)" : "Free"}</b>\n` +
+    `💰 Price: <b>₹${Number(t.price || 0).toFixed(2)}</b>\n` +
+    `📅 Criteria: <b>${criteriaLabel(t.billing_criteria)}</b>\n` +
+    `🎁 Free Uses Before Paid: <b>${Number(t.free_limit || 0)}</b>\n` +
+    `📝 ${contestHtml(t.description)}`;
+
+  return ctx.reply(msg, {
+    parse_mode: "HTML",
+    ...Markup.inlineKeyboard([
+      [Markup.button.callback(t.is_enabled ? "🔴 Turn OFF" : "🟢 Turn ON", `otool_toggle:${t.tool_key}`)],
+      [Markup.button.callback(t.is_premium ? "🆓 Make Free" : "💎 Make Premium", `otool_type:${t.tool_key}`)],
+      [
+        Markup.button.callback("💰 Set Price ₹", `otool_price:${t.tool_key}`),
+        Markup.button.callback("🎁 Free Limit", `otool_freelimit:${t.tool_key}`)
+      ],
+      [Markup.button.callback("📅 Criteria: Per Use", `otool_crit:${t.tool_key}:per_use`), Markup.button.callback("📅 Daily (24h)", `otool_crit:${t.tool_key}:daily`)],
+      [Markup.button.callback("📅 Monthly (30d)", `otool_crit:${t.tool_key}:monthly`), Markup.button.callback("📅 Lifetime", `otool_crit:${t.tool_key}:lifetime`)],
+      [Markup.button.callback("⬅️ Back to Tools Manager", "owner_tools_back")]
+    ])
+  });
+}
+
+function toolPromptText(t) {
+  const prompts = {
+    qr_gen: "Apna text ya URL bhejein — bot turant uska PNG QR code bhej dega.",
+    pass_gen: "Password ki length bhejein (6 se 64, example: 16):",
+    text_case: "Apna text bhejein (UPPER, lower, Title, Reverse aur word count milega):",
+    fancy_text: "Apna naam ya bio text bhejein (stylish fonts mein convert hoga):",
+    base64: "Encode ke liye `e: text` ya Decode ke liye `d: base64` bhejein:",
+    hash_gen: "Jis text ka MD5, SHA-1, SHA-256 hash chahiye wo bhejein:",
+    url_encode: "Encode ke liye `e: url` ya Decode ke liye `d: encoded_url` bhejein:",
+    calc: "Apna math expression bhejein (example: `(250 + 50) * 1.18`):",
+    unit_conv: "Format bhejein (example: `10 km`, `5 kg`, `100 c`, `12 inch`, `20 cm`, `10 mile`, `50 lb`):",
+    age_calc: "Apni Date of Birth bhejein (format: `YYYY-MM-DD`, example: `2000-06-13`):",
+    emi_calc: "Format: `LoanAmount InterestRate% Months` (example: `500000 10.5 36`):",
+    gst_calc: "Format: `Amount GST%` (example: `1000 18`):",
+    random_pick: "Comma-separated options bhejein (example: `Option1, Option2, Option3`) ya `toss` likhein:",
+    tg_id: "Aapka info neeche hai!"
+  };
+  return `🛠️ <b>${contestHtml(t.tool_name)}</b>\n\n${prompts[t.tool_key] || "Input bhejein:"}\n\nCancel: /cancel`;
+}
+
+async function openToolForUser(ctx, toolKey) {
+  const t = await getToolConfig(toolKey);
+  if (!t || !t.is_enabled) {
+    return ctx.answerCbQuery("Ye tool abhi band hai.", { show_alert: true });
+  }
+
+  const uid = String(ctx.from.id);
+  if (t.tool_key === "tg_id") {
+    await ctx.answerCbQuery();
+    const name = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ") || "—";
+    const uname = ctx.from.username ? `@${ctx.from.username}` : "Not set";
+    return ctx.reply(
+      `🆔 <b>YOUR TELEGRAM INFO</b>\n\n` +
+      `👤 Name: <b>${contestHtml(name)}</b>\n` +
+      `🔢 Telegram ID: <code>${uid}</code>\n` +
+      `🔗 Username: ${contestHtml(uname)}\n` +
+      `🌐 Language: ${contestHtml(ctx.from.language_code || "—")}`,
+      { parse_mode: "HTML" }
+    );
+  }
+
+  const isPaidTool = Boolean(t.is_premium && Number(t.price) > 0 && !isOwner(ctx));
+  if (isPaidTool) {
+    const access = await getUserToolAccess(uid, t.tool_key);
+    const used = Number(access?.usage_count || 0);
+    const expiresAt = access?.expires_at ? new Date(access.expires_at).getTime() : 0;
+    const hasActivePass =
+      (t.billing_criteria === "lifetime" && Boolean(access?.lifetime_unlocked)) ||
+      (["daily", "monthly"].includes(t.billing_criteria) && expiresAt > Date.now());
+
+    if (!hasActivePass) {
+      if (Number(t.free_limit || 0) > 0 && used < Number(t.free_limit)) {
+        // Free trial available
+      } else {
+        const bal = await getUserDualBalances(uid);
+        await ctx.answerCbQuery();
+        return ctx.reply(
+          `💎 <b>PREMIUM TOOL: ${contestHtml(t.tool_name)}</b>\n\n` +
+          `📝 ${contestHtml(t.description)}\n` +
+          `💰 Price: <b>₹${Number(t.price).toFixed(2)}</b>\n` +
+          `📅 Criteria: <b>${criteriaLabel(t.billing_criteria)}</b>\n` +
+          `💵 Aapka Wallet: <b>₹${bal.total.toFixed(2)}</b> (🟡 ₹${bal.deposit.toFixed(2)} + 🟢 ₹${bal.winning.toFixed(2)})\n\n` +
+          `Continue karne ke liye neeche button se pay karein:`,
+          {
+            parse_mode: "HTML",
+            ...Markup.inlineKeyboard([
+              [Markup.button.callback(`💳 Pay ₹${Number(t.price).toFixed(2)} & Unlock`, `tool_pay:${t.tool_key}`)],
+              [Markup.button.callback("⬅️ Back to Tools", "tools_menu_back")]
+            ])
+          }
+        );
+      }
+    }
+  }
+
+  await ctx.answerCbQuery();
+  setSession(ctx, { action: "tool_input", toolKey: t.tool_key, channel: getSession(ctx)?.channel || null, admin: Boolean(getSession(ctx)?.admin) });
+  return ctx.reply(toolPromptText(t), { parse_mode: "HTML" });
+}
+
+function toFancyText(text) {
+  const normal = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const bold =   "𝐀𝐁𝐂𝐃𝐄𝐅𝐆𝐇𝐈𝐉𝐊𝐋𝐌𝐍𝐎𝐏𝐐𝐑𝐒𝐓𝐔𝐕𝐖𝐗𝐘𝐙𝐚𝐛𝐜𝐝𝐞𝐟𝐠𝐡𝐢𝐣𝐤𝐥𝐦𝐧𝐨𝐩𝐪𝐫𝐬𝐭𝐮𝐯𝐰𝐱𝐲𝐳𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗";
+  const italic = "𝐴𝐵𝐶𝐷𝐸𝐹𝐺𝐻𝐼𝐽𝐾𝐿𝑀𝑁𝑂𝑃𝑄𝑅𝑆𝑇𝑈𝑉𝑊𝑋𝑌𝑍𝑎𝑏𝑐𝑑𝑒𝑓𝑔ℎ𝑖𝑗𝑘𝑙𝑚𝑛𝑜𝑝𝑞𝑟𝑠𝑡𝑢𝑣𝑤𝑥𝑦𝑧0123456789";
+  const script = "𝒜ℬ𝒞𝒟ℰℱ𝒢ℋℐ𝒥𝒦ℒℳ𝒩𝒪𝒫𝒬ℛ𝒮𝒯𝒰𝒱𝒲𝒳𝒴𝒵𝒶𝒷𝒸𝒹ℯ𝒻ℊ𝒽𝒾𝒿𝓀𝓁𝓂𝓃ℴ𝓅𝓆𝓇𝓈𝓉𝓊𝓋𝓌𝓍𝓎𝓏0123456789";
+  const mapStr = (s, target) => {
+    const arr = Array.from(target);
+    return Array.from(s).map(ch => {
+      const idx = normal.indexOf(ch);
+      return idx >= 0 && arr[idx] ? arr[idx] : ch;
+    }).join("");
+  };
+  return [
+    `1. <b>Bold:</b> ${mapStr(text, bold)}`,
+    `2. <b>Italic:</b> ${mapStr(text, italic)}`,
+    `3. <b>Script:</b> ${mapStr(text, script)}`,
+    `4. <b>Caps:</b> ${contestHtml(text.toUpperCase())}`
+  ].join("\n\n");
+}
+
+function safeEvalMath(expr) {
+  const cleaned = String(expr || "").replace(/[^0-9+\-*/().%\s]/g, "");
+  if (!cleaned.trim() || cleaned.length > 100) return null;
+  try {
+    // eslint-disable-next-line no-new-func
+    const val = Function(`"use strict"; return (${cleaned});`)();
+    return Number.isFinite(val) ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+async function processToolInput(ctx, session, text) {
+  const toolKey = session.toolKey;
+  const uid = String(ctx.from.id);
+  const t = await getToolConfig(toolKey);
+  if (!t) {
+    sessions.delete(uid);
+    return ctx.reply("Tool available nahi hai.");
+  }
+
+  // Track usage
+  const access = await getUserToolAccess(uid, toolKey);
+  const newCount = Number(access?.usage_count || 0) + 1;
+  await upsertUserToolAccess(uid, toolKey, {
+    usage_count: newCount,
+    expires_at: access?.expires_at || null,
+    lifetime_unlocked: Boolean(access?.lifetime_unlocked)
+  });
+
+  // Restore session after tool execution so user can continue seamlessly
+  if (session.channel) {
+    setSession(ctx, { action: "active_channel", channel: session.channel, admin: Boolean(session.admin) });
+  } else {
+    sessions.delete(uid);
+  }
+
+  try {
+    if (toolKey === "qr_gen") {
+      const buf = await QRCode.toBuffer(text.slice(0, 1000), { type: "png", width: 600, margin: 2 });
+      return ctx.replyWithPhoto({ source: buf }, { caption: `✅ QR Code ready for:\n${safeSlice(text, 200)}` });
+    }
+    if (toolKey === "pass_gen") {
+      const len = Math.max(6, Math.min(64, Number(text) || 16));
+      const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*_-";
+      const bytes = crypto.randomBytes(len);
+      const pw = Array.from(bytes, b => chars[b % chars.length]).join("");
+      return ctx.reply(`🔐 <b>STRONG PASSWORD (${len} chars)</b>\n\n<code>${contestHtml(pw)}</code>`, { parse_mode: "HTML" });
+    }
+    if (toolKey === "text_case") {
+      const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+      const title = text.replace(/\w\S*/g, w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+      const rev = Array.from(text).reverse().join("");
+      return ctx.reply(
+        `📝 <b>TEXT CONVERTER</b>\n\n` +
+        `• <b>UPPER:</b> <code>${contestHtml(text.toUpperCase())}</code>\n` +
+        `• <b>lower:</b> <code>${contestHtml(text.toLowerCase())}</code>\n` +
+        `• <b>Title:</b> <code>${contestHtml(title)}</code>\n` +
+        `• <b>Reverse:</b> <code>${contestHtml(rev)}</code>\n\n` +
+        `📊 Characters: <b>${text.length}</b> | Words: <b>${words}</b>`,
+        { parse_mode: "HTML" }
+      );
+    }
+    if (toolKey === "fancy_text") {
+      return ctx.reply(`✨ <b>FANCY FONTS</b>\n\n${toFancyText(text.slice(0, 200))}`, { parse_mode: "HTML" });
+    }
+    if (toolKey === "base64") {
+      if (/^d:/i.test(text)) {
+        const decoded = Buffer.from(text.slice(2).trim(), "base64").toString("utf8");
+        return ctx.reply(`🔓 <b>Base64 Decoded:</b>\n<code>${contestHtml(decoded)}</code>`, { parse_mode: "HTML" });
+      }
+      const raw = /^e:/i.test(text) ? text.slice(2).trim() : text;
+      const encoded = Buffer.from(raw, "utf8").toString("base64");
+      return ctx.reply(`🔒 <b>Base64 Encoded:</b>\n<code>${contestHtml(encoded)}</code>`, { parse_mode: "HTML" });
+    }
+    if (toolKey === "hash_gen") {
+      const md5 = crypto.createHash("md5").update(text).digest("hex");
+      const sha1 = crypto.createHash("sha1").update(text).digest("hex");
+      const sha256 = crypto.createHash("sha256").update(text).digest("hex");
+      return ctx.reply(
+        `#️⃣ <b>HASH GENERATOR</b>\n\n` +
+        `<b>MD5:</b>\n<code>${md5}</code>\n\n` +
+        `<b>SHA-1:</b>\n<code>${sha1}</code>\n\n` +
+        `<b>SHA-256:</b>\n<code>${sha256}</code>`,
+        { parse_mode: "HTML" }
+      );
+    }
+    if (toolKey === "url_encode") {
+      if (/^d:/i.test(text)) {
+        return ctx.reply(`🔓 <b>URL Decoded:</b>\n<code>${contestHtml(decodeURIComponent(text.slice(2).trim()))}</code>`, { parse_mode: "HTML" });
+      }
+      const raw = /^e:/i.test(text) ? text.slice(2).trim() : text;
+      return ctx.reply(`🔒 <b>URL Encoded:</b>\n<code>${contestHtml(encodeURIComponent(raw))}</code>`, { parse_mode: "HTML" });
+    }
+    if (toolKey === "calc") {
+      const res = safeEvalMath(text);
+      if (res === null) return ctx.reply("❌ Valid math expression bhejein. Example: `(250 + 50) * 2`");
+      return ctx.reply(`🧮 <b>Result:</b> <code>${res}</code>`, { parse_mode: "HTML" });
+    }
+    if (toolKey === "unit_conv") {
+      const m = text.trim().toLowerCase().match(/^(-?\d+(?:\.\d+)?)\s*([a-z]+)$/);
+      if (!m) return ctx.reply("❌ Format: `10 km`, `5 kg`, `100 c`, `12 inch`, `20 cm`, `10 mile`, `50 lb`");
+      const val = Number(m[1]), unit = m[2];
+      let out = null;
+      if (unit === "km") out = `${val} km = ${(val * 0.621371).toFixed(4)} miles`;
+      else if (unit === "mile" || unit === "miles") out = `${val} miles = ${(val * 1.60934).toFixed(4)} km`;
+      else if (unit === "kg") out = `${val} kg = ${(val * 2.20462).toFixed(4)} lbs`;
+      else if (unit === "lb" || unit === "lbs") out = `${val} lbs = ${(val * 0.453592).toFixed(4)} kg`;
+      else if (unit === "c") out = `${val}°C = ${((val * 9) / 5 + 32).toFixed(2)}°F`;
+      else if (unit === "f") out = `${val}°F = ${(((val - 32) * 5) / 9).toFixed(2)}°C`;
+      else if (unit === "cm") out = `${val} cm = ${(val / 2.54).toFixed(4)} inches`;
+      else if (unit === "inch" || unit === "in") out = `${val} inches = ${(val * 2.54).toFixed(4)} cm`;
+      if (!out) return ctx.reply("❌ Supported units: km, mile, kg, lb, c, f, cm, inch");
+      return ctx.reply(`📐 <b>Converted:</b> ${out}`, { parse_mode: "HTML" });
+    }
+    if (toolKey === "age_calc") {
+      const m = text.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!m) return ctx.reply("❌ Format: `YYYY-MM-DD` (example: `2000-06-13`)");
+      const dob = new Date(`${text.trim()}T00:00:00Z`);
+      if (Number.isNaN(dob.getTime())) return ctx.reply("❌ Valid date bhejein.");
+      const now = new Date();
+      let years = now.getUTCFullYear() - dob.getUTCFullYear();
+      let months = now.getUTCMonth() - dob.getUTCMonth();
+      let days = now.getUTCDate() - dob.getUTCDate();
+      if (days < 0) { months--; days += 30; }
+      if (months < 0) { years--; months += 12; }
+      return ctx.reply(`🎂 <b>Exact Age:</b> ${years} years, ${months} months, ${days} days`, { parse_mode: "HTML" });
+    }
+    if (toolKey === "emi_calc") {
+      const parts = text.trim().split(/\s+/).map(Number);
+      if (parts.length !== 3 || parts.some(n => !Number.isFinite(n) || n <= 0)) {
+        return ctx.reply("❌ Format: `LoanAmount InterestRate% Months` (example: `500000 10.5 36`)");
+      }
+      const [P, annualRate, n] = parts;
+      const r = annualRate / 12 / 100;
+      const emi = (P * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
+      const total = emi * n;
+      const interest = total - P;
+      return ctx.reply(
+        `🏦 <b>EMI CALCULATOR</b>\n\n` +
+        `• Loan: ₹${P.toFixed(2)}\n` +
+        `• Monthly EMI: <b>₹${emi.toFixed(2)}</b>\n` +
+        `• Total Interest: ₹${interest.toFixed(2)}\n` +
+        `• Total Payable: ₹${total.toFixed(2)}`,
+        { parse_mode: "HTML" }
+      );
+    }
+    if (toolKey === "gst_calc") {
+      const parts = text.trim().split(/\s+/).map(Number);
+      if (parts.length !== 2 || parts.some(n => !Number.isFinite(n) || n < 0)) {
+        return ctx.reply("❌ Format: `Amount GST%` (example: `1000 18`)");
+      }
+      const [amt, rate] = parts;
+      const gst = (amt * rate) / 100;
+      return ctx.reply(
+        `🧾 <b>GST CALCULATOR</b>\n\n` +
+        `• Base Amount: ₹${amt.toFixed(2)}\n` +
+        `• GST (${rate}%): ₹${gst.toFixed(2)}\n` +
+        `• Total Amount: <b>₹${(amt + gst).toFixed(2)}</b>`,
+        { parse_mode: "HTML" }
+      );
+    }
+    if (toolKey === "random_pick") {
+      if (text.trim().toLowerCase() === "toss") {
+        const side = Math.random() < 0.5 ? "🪙 HEADS" : "🪙 TAILS";
+        return ctx.reply(`<b>Toss Result:</b> ${side}`, { parse_mode: "HTML" });
+      }
+      const opts = text.split(",").map(s => s.trim()).filter(Boolean);
+      if (opts.length < 2) return ctx.reply("❌ Kam se kam 2 comma-separated options bhejein, ya `toss` likhein.");
+      const pick = opts[Math.floor(Math.random() * opts.length)];
+      return ctx.reply(`🎯 <b>Selected:</b> <b>${contestHtml(pick)}</b>`, { parse_mode: "HTML" });
+    }
+  } catch (e) {
+    console.error("Tool execution error:", toolKey, e?.message || e);
+    return ctx.reply("❌ Tool process karne mein error aaya. Input check karke dobara try karein.");
+  }
+}
+
+bot.action(/^tool_open:([a-z0-9_]+)$/, async ctx => openToolForUser(ctx, ctx.match[1]));
+bot.action("tools_menu_back", async ctx => {
+  await ctx.answerCbQuery();
+  return showToolsMenu(ctx);
+});
+bot.action(/^tool_pay:([a-z0-9_]+)$/, async ctx => {
+  const toolKey = ctx.match[1];
+  const t = await getToolConfig(toolKey);
+  if (!t || !t.is_enabled) return ctx.answerCbQuery("Tool unavailable.", { show_alert: true });
+  const uid = String(ctx.from.id);
+  const price = Number(t.price || 0);
+  const session = getSession(ctx);
+  const cid = Number(session?.channel?.id || 0);
+  const res = await deductDualWalletForEntry(uid, cid, price, "tool_purchase", `Tool: ${t.tool_name} (${criteriaLabel(t.billing_criteria)})`);
+  if (!res.ok) {
+    return ctx.answerCbQuery(`Balance kam hai! Required ₹${price.toFixed(2)}, Total ₹${res.balance.total.toFixed(2)}`, { show_alert: true });
+  }
+  let expiresAt = null;
+  let lifetimeUnlocked = false;
+  if (t.billing_criteria === "daily") expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  else if (t.billing_criteria === "monthly") expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  else if (t.billing_criteria === "lifetime") lifetimeUnlocked = true;
+
+  await upsertUserToolAccess(uid, t.tool_key, {
+    usage_count: 0,
+    expires_at: expiresAt,
+    lifetime_unlocked: lifetimeUnlocked
+  });
+  await ctx.answerCbQuery(`✅ Unlocked! ₹${price.toFixed(2)} deducted.`);
+  setSession(ctx, { action: "tool_input", toolKey: t.tool_key, channel: session?.channel || null, admin: Boolean(session?.admin) });
+  return ctx.reply(`✅ <b>${contestHtml(t.tool_name)}</b> unlock ho gaya! (New Balance: ₹${res.balance.total.toFixed(2)})\n\n${toolPromptText(t)}`, { parse_mode: "HTML" });
+});
+
+bot.action("owner_tools_back", async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery("Owner only", { show_alert: true });
+  await ctx.answerCbQuery();
+  return showOwnerToolsManager(ctx);
+});
+bot.action(/^owner_tool_edit:([a-z0-9_]+)$/, async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery("Owner only", { show_alert: true });
+  await ctx.answerCbQuery();
+  return showOwnerToolDetail(ctx, ctx.match[1]);
+});
+bot.action(/^otool_toggle:([a-z0-9_]+)$/, async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery("Owner only", { show_alert: true });
+  const t = await getToolConfig(ctx.match[1]);
+  if (!t) return ctx.answerCbQuery("Not found", { show_alert: true });
+  await saveToolConfig(t.tool_key, { is_enabled: !t.is_enabled });
+  await ctx.answerCbQuery(t.is_enabled ? "Tool turned OFF" : "Tool turned ON");
+  return showOwnerToolDetail(ctx, t.tool_key);
+});
+bot.action(/^otool_type:([a-z0-9_]+)$/, async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery("Owner only", { show_alert: true });
+  const t = await getToolConfig(ctx.match[1]);
+  if (!t) return ctx.answerCbQuery("Not found", { show_alert: true });
+  const nextPrem = !t.is_premium;
+  await saveToolConfig(t.tool_key, {
+    is_premium: nextPrem,
+    billing_criteria: nextPrem && t.billing_criteria === "free" ? "per_use" : (!nextPrem ? "free" : t.billing_criteria)
+  });
+  await ctx.answerCbQuery(nextPrem ? "Set to Premium" : "Set to Free");
+  return showOwnerToolDetail(ctx, t.tool_key);
+});
+bot.action(/^otool_crit:([a-z0-9_]+):(per_use|daily|monthly|lifetime)$/, async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery("Owner only", { show_alert: true });
+  await saveToolConfig(ctx.match[1], { billing_criteria: ctx.match[2], is_premium: true });
+  await ctx.answerCbQuery(`Criteria: ${criteriaLabel(ctx.match[2])}`);
+  return showOwnerToolDetail(ctx, ctx.match[1]);
+});
+bot.action(/^otool_price:([a-z0-9_]+)$/, async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery("Owner only", { show_alert: true });
+  await ctx.answerCbQuery();
+  setSession(ctx, { action: "owner_tool_set_price", toolKey: ctx.match[1] });
+  return ctx.reply("💰 Is tool ka naya Price ₹ mein bhejein (0 = free, example: 5 ya 19.99). Cancel: /cancel");
+});
+bot.action(/^otool_freelimit:([a-z0-9_]+)$/, async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery("Owner only", { show_alert: true });
+  await ctx.answerCbQuery();
+  setSession(ctx, { action: "owner_tool_set_freelimit", toolKey: ctx.match[1] });
+  return ctx.reply("🎁 Payment maangne se pehle kitni FREE uses allow karni hain? Number bhejein (0 se 1000). Cancel: /cancel");
+});
+// ---------------- END ALL-IN-ONE TOOLS SECTION ----------------
+
 
 // ---------------- REFER & EARN SYSTEM (₹2 🟡 BOTH USERS ON ₹5+ FIRST DEPOSIT) ----------------
 const REFER_REWARD_AMOUNT = 2.00;
@@ -4080,7 +4628,6 @@ bot.start(async ctx => {
   }
   return showMainMenu(ctx);
 });
-bot.command("menu", showMainMenu);
 
 bot.command("cancel", async ctx => {
   const previous = getSession(ctx);
@@ -4561,7 +5108,7 @@ bot.on("text", async ctx => {
     const userContestSession = session.action === 'contest_register_name';
     const userPaidVoteSession = session.action === 'paid_vote_amount';
     const userBetSession = Boolean(session.isUserPlaced) && ["bet_select_game", "bet_entry_fee", "bet_winner_prize"].includes(session.action);
-    const userWithdrawSession = ["withdraw_method", "withdraw_details", "withdraw_amount"].includes(session.action);
+    const userWithdrawSession = ["withdraw_method", "withdraw_details", "withdraw_amount", "tool_input"].includes(session.action);
     const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason", "withdraw_reject_reason", "withdraw_approve_code"].includes(session.action) &&
       await isChannelPaymentAdmin(uid, session.request?.channel_id).catch(() => false);
 
@@ -5151,6 +5698,32 @@ bot.on("text", async ctx => {
       }
     }
 
+    if (session.action === "tool_input") {
+      return processToolInput(ctx, session, text);
+    }
+
+    if (session.action === "owner_tool_set_price") {
+      if (!isOwner(ctx)) return ctx.reply("Owner only.");
+      const price = Number(text);
+      if (!Number.isFinite(price) || price < 0 || price > 100000) {
+        return ctx.reply("❌ ₹0 se ₹100000 tak valid price bhejein. Cancel: /cancel");
+      }
+      await saveToolConfig(session.toolKey, { price, is_premium: price > 0, billing_criteria: price > 0 ? "per_use" : "free" });
+      sessions.delete(uid);
+      return showOwnerToolDetail(ctx, session.toolKey);
+    }
+
+    if (session.action === "owner_tool_set_freelimit") {
+      if (!isOwner(ctx)) return ctx.reply("Owner only.");
+      const limit = Number(text);
+      if (!Number.isInteger(limit) || limit < 0 || limit > 1000) {
+        return ctx.reply("❌ 0 se 1000 tak valid number bhejein. Cancel: /cancel");
+      }
+      await saveToolConfig(session.toolKey, { free_limit: limit });
+      sessions.delete(uid);
+      return showOwnerToolDetail(ctx, session.toolKey);
+    }
+
     if (session.action === "add_channel") {
       return processAddChannel(ctx, text);
     }
@@ -5484,6 +6057,7 @@ bot.on("text", async ctx => {
   }
   if (key === "Check Balance") return showWalletBalance(ctx, active?.channel);
   if (key.startsWith("Refer & Earn")) return showReferMenu(ctx);
+  if (key === "Tools") return showToolsMenu(ctx);
   if (key === "Wallet History") return showWalletHistory(ctx, active?.channel);
   if (key === "Redeem Promo") {
     if (!active?.channel) return ctx.reply("Pehle channel select karein.");
@@ -5622,6 +6196,7 @@ bot.on("text", async ctx => {
       if (key === "User Management") return showOwnerUsers(ctx, 0);
       if (key === "Payment Records") return showOwnerPayments(ctx, 0);
       if (key === "Broadcast History") return showOwnerBroadcasts(ctx, 0);
+      if (key === "Manage Tools") return showOwnerToolsManager(ctx);
       if (key === "Delete Data") return showOwnerDeleteData(ctx);
       if (key === "Send Winning ₹") {
         const channels = await loadOwnerChannels().catch(() => []);
@@ -5898,6 +6473,10 @@ const server = app.listen(PORT, async () => {
     }
 
     console.log(`Webhook active: @${botInfo.username}`);
+    await bot.telegram.setMyCommands([
+      { command: "start", description: "Bot start karein aur dashboard kholein" },
+      { command: "cancel", description: "Current action cancel karein" }
+    ]).catch(e => console.warn("setMyCommands skipped:", e?.message || e));
     await processDueAnnouncementDeletions();
     const announcementDeleteTimer = setInterval(processDueAnnouncementDeletions, 60 * 1000);
     announcementDeleteTimer.unref?.();
