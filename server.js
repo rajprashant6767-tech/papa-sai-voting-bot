@@ -5,6 +5,9 @@ const { Telegraf, Markup } = require("telegraf");
 const QRCode = require("qrcode");
 const Tesseract = require("tesseract.js");
 const sharp = require("sharp");
+const fs = require("fs");
+const path = require("path");
+const { spawn } = require("child_process");
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -2983,14 +2986,155 @@ bot.action(/^otool_freelimit:([a-z0-9_]+)$/, async ctx => {
 });
 // ---------------- END ALL-IN-ONE TOOLS SECTION ----------------
 
-// ---------------- HOSTING + BILLING + AUTO-EXPIRY NOTIFICATIONS ----------------
+// ---------------- HOSTING + BILLING + CODE/TEMPLATE RUNNER + AUTO-EXPIRY ----------------
+const hostedBotRunners = new Map(); // id -> { bot, proc, telegramId, label, mode }
+const HOSTED_BOTS_DIR = path.join(process.cwd(), "hosted_bots");
+
+function maskToken(token) {
+  const s = String(token || "");
+  if (s.length < 12) return "****";
+  return `${s.slice(0, 6)}...${s.slice(-4)}`;
+}
+
+function getBotWorkspaceDir(botRowId) {
+  return path.join(HOSTED_BOTS_DIR, `bot_${Number(botRowId)}`);
+}
+
 async function getUserHostings(telegramId) {
   try {
     return await supabaseTable(
-      `zyntra_hosting_plans?select=*&telegram_id=eq.${encodeURIComponent(String(telegramId))}&order=created_at.desc&limit=5`
+      `zyntra_user_hosted_bots?select=*&telegram_id=eq.${encodeURIComponent(String(telegramId))}&order=id.desc&limit=5`
     ) || [];
   } catch {
     return [];
+  }
+}
+
+async function stopHostedBotRuntime(botRowId) {
+  const id = Number(botRowId);
+  const entry = hostedBotRunners.get(id);
+  if (entry?.proc) {
+    try { entry.proc.kill("SIGTERM"); } catch {}
+  }
+  if (entry?.bot) {
+    try { await entry.bot.stop("HOSTING_STOP"); } catch {}
+  }
+  hostedBotRunners.delete(id);
+  await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}`, {
+    method: "PATCH",
+    body: { status: "stopped", updated_at: new Date().toISOString() }
+  }).catch(() => {});
+}
+
+async function startHostedBotRuntime(row) {
+  const id = Number(row.id);
+  await stopHostedBotRuntime(id);
+
+  const wsDir = getBotWorkspaceDir(id);
+  const entryJs = path.join(wsDir, "index.js");
+  const entryPy = path.join(wsDir, "bot.py");
+
+  try {
+    if (fs.existsSync(entryJs)) {
+      const proc = spawn(process.execPath, [entryJs], {
+        cwd: wsDir,
+        env: {
+          PATH: process.env.PATH || "",
+          BOT_TOKEN: row.bot_token,
+          TELEGRAM_BOT_TOKEN: row.bot_token,
+          NODE_ENV: "production"
+        },
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let logs = "";
+      proc.stdout?.on("data", d => { logs = (logs + d.toString()).slice(-1500); });
+      proc.stderr?.on("data", d => { logs = (logs + d.toString()).slice(-1500); });
+      proc.on("exit", async code => {
+        hostedBotRunners.delete(id);
+        await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}`, {
+          method: "PATCH",
+          body: {
+            status: code === 0 ? "stopped" : "error",
+            last_error: code === 0 ? null : `Exited (${code}): ${logs.slice(-160)}`,
+            updated_at: new Date().toISOString()
+          }
+        }).catch(() => {});
+      });
+      hostedBotRunners.set(id, { proc, telegramId: String(row.telegram_id), label: row.bot_label, mode: "custom_js" });
+      await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}`, {
+        method: "PATCH",
+        body: { status: "running", last_error: null, updated_at: new Date().toISOString() }
+      }).catch(() => {});
+      return { ok: true };
+    }
+
+    if (fs.existsSync(entryPy)) {
+      const pyBin = process.env.PYTHON_BIN || "python3";
+      const proc = spawn(pyBin, [entryPy], {
+        cwd: wsDir,
+        env: {
+          PATH: process.env.PATH || "",
+          BOT_TOKEN: row.bot_token,
+          TELEGRAM_BOT_TOKEN: row.bot_token
+        },
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let logs = "";
+      proc.stdout?.on("data", d => { logs = (logs + d.toString()).slice(-1500); });
+      proc.stderr?.on("data", d => { logs = (logs + d.toString()).slice(-1500); });
+      proc.on("exit", async code => {
+        hostedBotRunners.delete(id);
+        await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}`, {
+          method: "PATCH",
+          body: {
+            status: code === 0 ? "stopped" : "error",
+            last_error: code === 0 ? null : `Exited (${code}): ${logs.slice(-160)}`,
+            updated_at: new Date().toISOString()
+          }
+        }).catch(() => {});
+      });
+      hostedBotRunners.set(id, { proc, telegramId: String(row.telegram_id), label: row.bot_label, mode: "custom_py" });
+      await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}`, {
+        method: "PATCH",
+        body: { status: "running", last_error: null, updated_at: new Date().toISOString() }
+      }).catch(() => {});
+      return { ok: true };
+    }
+
+    // Template / Config-based Telegraf runner
+    let cfg = {};
+    try { cfg = JSON.parse(row.last_error || "{}"); } catch {}
+    const welcomeMsg = cfg.welcome || `🤖 ${row.bot_label} is online & hosted via Zyntra Bot!`;
+    const autoReply = cfg.autoReply || "";
+    const child = new Telegraf(row.bot_token);
+    child.start(c => c.reply(welcomeMsg));
+    child.on("text", c => {
+      if (c.message.text === "/ping") return c.reply("🏓 Pong! Bot is running.");
+      if (autoReply && !c.message.text.startsWith("/")) return c.reply(autoReply);
+    });
+    await child.launch({ dropPendingUpdates: true });
+    hostedBotRunners.set(id, { bot: child, telegramId: String(row.telegram_id), label: row.bot_label, mode: "template" });
+    await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}`, {
+      method: "PATCH",
+      body: { status: "running", updated_at: new Date().toISOString() }
+    }).catch(() => {});
+    return { ok: true };
+  } catch (e) {
+    const errMsg = String(e?.description || e?.message || "Launch failed").slice(0, 200);
+    await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}`, {
+      method: "PATCH",
+      body: { status: "error", last_error: errMsg, updated_at: new Date().toISOString() }
+    }).catch(() => {});
+    return { ok: false, error: errMsg };
+  }
+}
+
+async function stopAllUserHostedBots(telegramId) {
+  const bots = await getUserHostings(telegramId);
+  for (const b of bots) {
+    if (b.status === "running" || hostedBotRunners.has(Number(b.id))) {
+      await stopHostedBotRuntime(b.id);
+    }
   }
 }
 
@@ -3005,26 +3149,47 @@ async function showHostingMenu(ctx) {
   const access = await getUserToolAccess(uid, "hosting");
   const expiresAt = access?.expires_at ? new Date(access.expires_at).getTime() : 0;
   const isLifetime = Boolean(access?.lifetime_unlocked);
-  const hasActive = isLifetime || expiresAt > Date.now();
+  const hasActive = isOwner(ctx) || isLifetime || expiresAt > Date.now() || !(cfg.is_premium && Number(cfg.price) > 0);
 
   const price = Number(cfg.price || 0);
   const criteria = cfg.billing_criteria || "free";
   const isPaid = Boolean(cfg.is_premium && price > 0);
 
-  let statusLine = "⚪ <b>Status:</b> Inactive (Plan activate nahi hai)";
-  if (hasActive) {
-    statusLine = isLifetime
-      ? "🟢 <b>Status:</b> Active (Lifetime)"
-      : `🟢 <b>Status:</b> Active (Valid till: ${formatDate(access.expires_at)})`;
-  }
+  let statusLine = "⚪ <b>Plan Status:</b> Inactive (Plan activate nahi hai)";
+  if (isOwner(ctx)) statusLine = "👑 <b>Plan Status:</b> Active (Owner Access)";
+  else if (isLifetime) statusLine = "🟢 <b>Plan Status:</b> Active (Lifetime)";
+  else if (expiresAt > Date.now()) statusLine = `🟢 <b>Plan Status:</b> Active (Valid till: ${formatDate(access.expires_at)})`;
+  else if (!isPaid) statusLine = "🟢 <b>Plan Status:</b> Free Hosting Enabled";
+
+  const myBots = await getUserHostings(uid);
+  const botText = myBots.length
+    ? myBots.map((b, i) => {
+        const icon = b.status === "running" ? "🟢" : b.status === "error" ? "🔴" : "⚪";
+        const wsDir = getBotWorkspaceDir(b.id);
+        const codeType = fs.existsSync(path.join(wsDir, "index.js")) ? "JS" : fs.existsSync(path.join(wsDir, "bot.py")) ? "PY" : "Template";
+        const err = b.last_error && !b.last_error.startsWith("{") ? `\n   ⚠️ <i>${contestHtml(b.last_error)}</i>` : "";
+        return `${i + 1}. ${icon} <b>${contestHtml(b.bot_label)}</b> — <code>${b.status.toUpperCase()}</code> (${codeType})\n   🔑 Token: <code>${maskToken(b.bot_token)}</code>${err}`;
+      }).join("\n\n")
+    : "<i>Abhi koi bot add nahi kiya gaya hai.</i>";
 
   const buttons = [];
   if (isPaid && !hasActive && !isOwner(ctx)) {
     buttons.push([
       Markup.button.callback(`🚀 Activate Hosting (₹${price.toFixed(2)} · ${criteriaLabel(criteria)})`, "host_buy_dynamic")
     ]);
-  } else if (hasActive || !isPaid || isOwner(ctx)) {
-    buttons.push([Markup.button.callback("🔄 Refresh Hosting Status", "host_menu_refresh")]);
+  } else {
+    buttons.push([Markup.button.callback("➕ Add Bot (Token)", "host_add_bot")]);
+    for (const b of myBots) {
+      const row = [];
+      if (b.status === "running") {
+        row.push(Markup.button.callback(`⏹️ Stop ${safeSlice(b.bot_label, 10)}`, `host_stop:${b.id}`));
+      } else {
+        row.push(Markup.button.callback(`▶️ Start ${safeSlice(b.bot_label, 10)}`, `host_start:${b.id}`));
+      }
+      row.push(Markup.button.callback("📄 Code", `host_code_menu:${b.id}`));
+      row.push(Markup.button.callback("🗑️", `host_del:${b.id}`));
+      buttons.push(row);
+    }
   }
   buttons.push([Markup.button.callback("🔄 Refresh", "host_menu_refresh")]);
 
@@ -3033,13 +3198,91 @@ async function showHostingMenu(ctx) {
     `${statusLine}\n` +
     `💰 <b>Price:</b> ${isPaid ? `₹${price.toFixed(2)} (${criteriaLabel(criteria)})` : "🟢 Free"}\n` +
     `💵 <b>Aapka Wallet:</b> ₹${bal.total.toFixed(2)} (🟡 ₹${bal.deposit.toFixed(2)} + 🟢 ₹${bal.winning.toFixed(2)})\n\n` +
-    `<i>⚙️ Price aur billing cycle Owner Panel → 🧰 Manage Tools → Hosting se control hota hai. Plan expire hone par service automatically band ho jayegi aur bot mein notification jayega.</i>`,
+    `🤖 <b>My Hosted Bots:</b>\n${botText}\n\n` +
+    `<i>💡 Aap apna <b>.js / .py</b> code upload kar sakte hain ya <b>Template Config</b> (Welcome/Auto-Reply) edit kar sakte hain.</i>`,
     { parse_mode: "HTML", ...Markup.inlineKeyboard(buttons) }
   );
 }
 
 bot.action("host_menu_refresh", async ctx => {
   await ctx.answerCbQuery("Refreshing...");
+  return showHostingMenu(ctx);
+});
+
+bot.action(/^host_code_menu:(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]);
+  await ctx.answerCbQuery();
+  return ctx.reply(
+    `📄 <b>BOT #${id} — CODE & CONFIG</b>\n\n` +
+    `• <b>Upload Code:</b> Apni <code>.js</code> ya <code>.py</code> file bhejein (document ke roop mein).\n` +
+    `• <b>Edit Template:</b> Welcome message ya Auto-Reply set karein.`,
+    {
+      parse_mode: "HTML",
+      ...Markup.inlineKeyboard([
+        [Markup.button.callback("📤 Upload .js / .py File", `host_upload_code:${id}`)],
+        [Markup.button.callback("✏️ Edit Welcome & Auto-Reply", `host_edit_tpl:${id}`)],
+        [Markup.button.callback("⬅️ Back", "host_menu_refresh")]
+      ])
+    }
+  );
+});
+
+bot.action(/^host_upload_code:(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]);
+  await ctx.answerCbQuery();
+  setSession(ctx, { action: "hosting_upload_file", hostedBotId: id, channel: getSession(ctx)?.channel || null, admin: Boolean(getSession(ctx)?.admin) });
+  return ctx.reply("📤 Apni <b>index.js</b> (Node) ya <b>bot.py</b> (Python) file Telegram Document ke roop mein bhejein.\nCancel: /cancel", { parse_mode: "HTML" });
+});
+
+bot.action(/^host_edit_tpl:(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]);
+  await ctx.answerCbQuery();
+  setSession(ctx, { action: "hosting_edit_welcome", hostedBotId: id, channel: getSession(ctx)?.channel || null, admin: Boolean(getSession(ctx)?.admin) });
+  return ctx.reply("✏️ Naya <b>Welcome Message</b> bhejein (uske baad Auto-Reply pucha jayega).\nCancel: /cancel", { parse_mode: "HTML" });
+});
+
+bot.action("host_add_bot", async ctx => {
+  await ctx.answerCbQuery();
+  setSession(ctx, { action: "hosting_add_token", channel: getSession(ctx)?.channel || null, admin: Boolean(getSession(ctx)?.admin) });
+  return ctx.reply(
+    "🤖 <b>ADD YOUR BOT</b>\n\n" +
+    "@BotFather se mila apna <b>Bot Token</b> bhejein.\n" +
+    "<i>Example: 1234567890:AAH...xyz</i>\n\nCancel: /cancel",
+    { parse_mode: "HTML" }
+  );
+});
+
+bot.action(/^host_start:(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]);
+  const uid = String(ctx.from.id);
+  const rows = await supabaseTable(`zyntra_user_hosted_bots?select=*&id=eq.${id}&telegram_id=eq.${encodeURIComponent(uid)}&limit=1`).catch(() => []);
+  const row = rows?.[0];
+  if (!row) return ctx.answerCbQuery("Bot nahi mila.", { show_alert: true });
+  await ctx.answerCbQuery("Starting bot...");
+  const res = await startHostedBotRuntime(row);
+  if (!res.ok) {
+    return ctx.reply(`❌ Bot start nahi hua:\n<code>${contestHtml(res.error)}</code>`, { parse_mode: "HTML" });
+  }
+  return showHostingMenu(ctx);
+});
+
+bot.action(/^host_stop:(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]);
+  await stopHostedBotRuntime(id);
+  await ctx.answerCbQuery("⏹️ Bot stopped!");
+  return showHostingMenu(ctx);
+});
+
+bot.action(/^host_del:(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]);
+  const uid = String(ctx.from.id);
+  await stopHostedBotRuntime(id);
+  fs.rmSync(getBotWorkspaceDir(id), { recursive: true, force: true });
+  await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}&telegram_id=eq.${encodeURIComponent(uid)}`, {
+    method: "DELETE",
+    prefer: "return=minimal"
+  }).catch(() => {});
+  await ctx.answerCbQuery("🗑️ Bot deleted!");
   return showHostingMenu(ctx);
 });
 
@@ -3081,15 +3324,16 @@ bot.action("host_buy_dynamic", async ctx => {
   });
 
   await ctx.answerCbQuery("✅ Hosting activated!");
-  return ctx.reply(
+  await ctx.reply(
     `✅ <b>HOSTING ACTIVATED!</b>\n\n` +
     `🌐 Service: <b>Hosting</b>\n` +
     `💰 Paid: <b>₹${price.toFixed(2)}</b> (New Balance: ₹${deduction.balance.total.toFixed(2)})\n` +
     `📅 Plan: <b>${criteriaLabel(criteria)}</b>\n` +
     (expiresAt ? `⏳ Valid Till: <b>${formatDate(expiresAt)}</b>\n\n` : "\n") +
-    `<i>Plan expire hone par service automatically band ho jayegi aur aapko bot mein notification mil jayega.</i>`,
+    `<i>Ab neeche <b>➕ Add Bot (Token)</b> dabakar apna bot host karein.</i>`,
     { parse_mode: "HTML" }
   );
+  return showHostingMenu(ctx);
 });
 
 let planExpirySweepRunning = false;
@@ -3099,7 +3343,6 @@ async function processDuePlanExpiries() {
   try {
     const nowIso = encodeURIComponent(new Date().toISOString());
 
-    // Auto-expire monthly/daily Tools AND Hosting via unified zyntra_tool_access
     const expiredRows = await supabaseTable(
       `zyntra_tool_access?select=*&and=(expires_at.not.is.null,expires_at.lte.${nowIso})`
     ).catch(() => []);
@@ -3108,6 +3351,10 @@ async function processDuePlanExpiries() {
       const t = await getToolConfig(row.tool_key).catch(() => null);
       const itemName = t?.tool_name || row.tool_key;
       const isHosting = row.tool_key === "hosting";
+
+      if (isHosting) {
+        await stopAllUserHostedBots(row.telegram_id).catch(() => {});
+      }
 
       await supabaseTable(
         `zyntra_tool_access?telegram_id=eq.${encodeURIComponent(row.telegram_id)}&tool_key=eq.${encodeURIComponent(row.tool_key)}`,
@@ -5970,7 +6217,25 @@ bot.on('video', async ctx => {
 
 bot.on('document', async ctx => {
   const s = getSession(ctx);
-  if (!s || s.action !== 'zyntra_ai_chat') return;
+  if (!s) return;
+  if (s.action === 'hosting_upload_file') {
+    const doc = ctx.message.document;
+    const fname = String(doc.file_name || "").toLowerCase();
+    if (!fname.endsWith(".js") && !fname.endsWith(".py")) {
+      return ctx.reply("❌ Sirf <b>.js</b> ya <b>.py</b> file upload karein.", { parse_mode: "HTML" });
+    }
+    const link = await ctx.telegram.getFileLink(doc.file_id);
+    const resp = await fetch(link.href);
+    const buf = Buffer.from(await resp.arrayBuffer());
+    const wsDir = getBotWorkspaceDir(s.hostedBotId);
+    fs.mkdirSync(wsDir, { recursive: true });
+    const targetName = fname.endsWith(".py") ? "bot.py" : "index.js";
+    fs.writeFileSync(path.join(wsDir, targetName), buf);
+    setSession(ctx, { action: "active_channel", channel: s.channel || null, admin: Boolean(s.admin) });
+    await ctx.reply(`✅ Code saved as <code>${targetName}</code>! Ab <b>▶️ Start</b> dabakar run karein.`, { parse_mode: "HTML" });
+    return showHostingMenu(ctx);
+  }
+  if (s.action !== 'zyntra_ai_chat') return;
   const doc = ctx.message.document;
   const mime = doc.mime_type || "";
   if (mime.startsWith("image/") || mime.startsWith("video/") || mime === "application/pdf") {
@@ -6053,10 +6318,11 @@ bot.on("text", async ctx => {
     const userPaidVoteSession = session.action === 'paid_vote_amount';
     const userBetSession = Boolean(session.isUserPlaced) && ["bet_select_game", "bet_entry_fee", "bet_winner_prize"].includes(session.action);
     const userWithdrawSession = ["withdraw_method", "withdraw_details", "withdraw_amount", "tool_input"].includes(session.action);
+    const userHostingSession = ["hosting_add_token", "hosting_edit_welcome", "hosting_edit_autoreply"].includes(session.action);
     const authorizedDepositReview = ["deposit_approve_confirm", "deposit_reject_reason", "withdraw_reject_reason", "withdraw_approve_code"].includes(session.action) &&
       await isChannelPaymentAdmin(uid, session.request?.channel_id).catch(() => false);
 
-    if (!isOwner(ctx) && !adminSession && !userDepositSession && !userPromoSession && !userContestSession && !userPaidVoteSession && !userBetSession && !userWithdrawSession && !authorizedDepositReview &&
+    if (!isOwner(ctx) && !adminSession && !userDepositSession && !userPromoSession && !userContestSession && !userPaidVoteSession && !userBetSession && !userWithdrawSession && !userHostingSession && !authorizedDepositReview &&
       session.action !== "active_channel" && session.action !== "user_channel_pick" && session.action !== "announcement_comment") {
       sessions.delete(uid);
       return ctx.reply("❌ Is action ki permission nahi hai. Menu se option dobara select karein.");
@@ -6639,6 +6905,48 @@ bot.on("text", async ctx => {
           "❌ Channel delete nahi ho saka. RPC signature aur Supabase logs check karein.",
           ownerKeyboard()
         );
+      }
+    }
+
+    if (session.action === "hosting_edit_welcome") {
+      setSession(ctx, { ...session, action: "hosting_edit_autoreply", welcomeText: text.slice(0, 500) });
+      return ctx.reply("✏️ Ab <b>Auto-Reply</b> text bhejein (OFF rakhne ke liye <code>NONE</code> bhejein):", { parse_mode: "HTML" });
+    }
+    if (session.action === "hosting_edit_autoreply") {
+      const autoReply = text.trim().toUpperCase() === "NONE" ? "" : text.slice(0, 500);
+      const payloadJson = JSON.stringify({ welcome: session.welcomeText || "", autoReply });
+      await supabaseTable(`zyntra_user_hosted_bots?id=${Number(session.hostedBotId)}`, {
+        method: "PATCH",
+        body: { last_error: payloadJson, updated_at: new Date().toISOString() }
+      }).catch(() => {});
+      setSession(ctx, { action: "active_channel", channel: session.channel || null, admin: Boolean(session.admin) });
+      await ctx.reply("✅ Template config save ho gaya! Ab <b>▶️ Start</b> dabakar apply karein.", { parse_mode: "HTML" });
+      return showHostingMenu(ctx);
+    }
+    if (session.action === "hosting_add_token") {
+      const token = text.trim();
+      if (!/^\d{6,15}:[A-Za-z0-9_-]{25,60}$/.test(token)) {
+        return ctx.reply("❌ Valid Bot Token nahi hai. @BotFather format bhejein (example: 1234567890:AAH...xyz). Cancel: /cancel");
+      }
+      try {
+        const probe = new Telegraf(token);
+        const me = await probe.telegram.getMe();
+        const label = `@${me.username || me.first_name || "MyBot"}`;
+        await supabaseTable("zyntra_user_hosted_bots", {
+          method: "POST",
+          body: [{
+            telegram_id: uid,
+            bot_label: label,
+            bot_token: token,
+            status: "stopped",
+            updated_at: new Date().toISOString()
+          }]
+        });
+        setSession(ctx, { action: "active_channel", channel: session.channel || null, admin: Boolean(session.admin) });
+        await ctx.reply(`✅ <b>${contestHtml(label)}</b> add ho gaya! Ab neeche <b>▶️ Start</b> dabakar host karein.`, { parse_mode: "HTML" });
+        return showHostingMenu(ctx);
+      } catch (e) {
+        return ctx.reply("❌ Ye Bot Token invalid hai ya Telegram verify nahi ho saka. Token check karke dobara bhejein.");
       }
     }
 
