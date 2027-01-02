@@ -363,7 +363,8 @@ const WEBHOOK_SECRET = crypto.createHash("sha256").update(BOT_TOKEN).digest("hex
 // intermittent ECONNRESET / "socket hang up" errors on sendPhoto requests.
 const telegramHttpsAgent = new https.Agent({ keepAlive: true, family: 4, timeout: 30000 });
 const bot = new Telegraf(BOT_TOKEN, {
-  telegram: { agent: telegramHttpsAgent }
+  telegram: { agent: telegramHttpsAgent },
+  handlerTimeout: 180000
 });
 const sessions = new Map();
 const betBroadcastMessages = new Map(); // gameId -> Array<{ chatId: string, messageId: number }>
@@ -2986,9 +2987,10 @@ bot.action(/^otool_freelimit:([a-z0-9_]+)$/, async ctx => {
 });
 // ---------------- END ALL-IN-ONE TOOLS SECTION ----------------
 
-// ---------------- HOSTING + BILLING + CODE/TEMPLATE RUNNER + AUTO-EXPIRY ----------------
+// ---------------- HOSTING + BILLING + CODE/TEMPLATE RUNNER + 2-DAY FREE TRIAL + AUTO-EXPIRY ----------------
 const hostedBotRunners = new Map(); // id -> { bot, proc, telegramId, label, mode }
 const HOSTED_BOTS_DIR = path.join(process.cwd(), "hosted_bots");
+const HOSTING_TRIAL_DAYS = 2;
 
 function maskToken(token) {
   const s = String(token || "");
@@ -3010,7 +3012,7 @@ async function getUserHostings(telegramId) {
   }
 }
 
-async function stopHostedBotRuntime(botRowId) {
+async function stopHostedBotRuntime(botRowId, nextStatus = "stopped") {
   const id = Number(botRowId);
   const entry = hostedBotRunners.get(id);
   if (entry?.proc) {
@@ -3022,8 +3024,12 @@ async function stopHostedBotRuntime(botRowId) {
   hostedBotRunners.delete(id);
   await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}`, {
     method: "PATCH",
-    body: { status: "stopped", updated_at: new Date().toISOString() }
+    body: { status: nextStatus, updated_at: new Date().toISOString() }
   }).catch(() => {});
+}
+
+async function pauseHostedBotRuntime(botRowId) {
+  return stopHostedBotRuntime(botRowId, "paused");
 }
 
 async function startHostedBotRuntime(row) {
@@ -3138,6 +3144,12 @@ async function stopAllUserHostedBots(telegramId) {
   }
 }
 
+function getHostingTrialMeta(access) {
+  const trialUsed = Boolean(access?.trial_used) || Number(access?.usage_count || 0) > 0;
+  const isTrial = Boolean(access?.is_trial);
+  return { trialUsed, isTrial };
+}
+
 async function showHostingMenu(ctx) {
   const uid = String(ctx.from.id);
   const cfg = await getToolConfig("hosting");
@@ -3149,40 +3161,63 @@ async function showHostingMenu(ctx) {
   const access = await getUserToolAccess(uid, "hosting");
   const expiresAt = access?.expires_at ? new Date(access.expires_at).getTime() : 0;
   const isLifetime = Boolean(access?.lifetime_unlocked);
-  const hasActive = isOwner(ctx) || isLifetime || expiresAt > Date.now() || !(cfg.is_premium && Number(cfg.price) > 0);
+  const isPaidPlan = Boolean(cfg.is_premium && Number(cfg.price) > 0);
+  const hasActive = isOwner(ctx) || isLifetime || expiresAt > Date.now() || !isPaidPlan;
 
+  const { trialUsed, isTrial } = getHostingTrialMeta(access);
   const price = Number(cfg.price || 0);
   const criteria = cfg.billing_criteria || "free";
-  const isPaid = Boolean(cfg.is_premium && price > 0);
 
   let statusLine = "⚪ <b>Plan Status:</b> Inactive (Plan activate nahi hai)";
   if (isOwner(ctx)) statusLine = "👑 <b>Plan Status:</b> Active (Owner Access)";
   else if (isLifetime) statusLine = "🟢 <b>Plan Status:</b> Active (Lifetime)";
-  else if (expiresAt > Date.now()) statusLine = `🟢 <b>Plan Status:</b> Active (Valid till: ${formatDate(access.expires_at)})`;
-  else if (!isPaid) statusLine = "🟢 <b>Plan Status:</b> Free Hosting Enabled";
+  else if (expiresAt > Date.now()) {
+    statusLine = isTrial
+      ? `🟡 <b>Plan Status:</b> Active (2-Day Free Trial · Valid till: ${formatDate(access.expires_at)})`
+      : `🟢 <b>Plan Status:</b> Active (Valid till: ${formatDate(access.expires_at)})`;
+  } else if (!isPaidPlan) {
+    statusLine = "🟢 <b>Plan Status:</b> Free Hosting Enabled";
+  }
 
   const myBots = await getUserHostings(uid);
   const botText = myBots.length
     ? myBots.map((b, i) => {
-        const icon = b.status === "running" ? "🟢" : b.status === "error" ? "🔴" : "⚪";
+        const isLive = hostedBotRunners.has(Number(b.id));
+        const liveStatus = isLive ? "running" : (b.status || "stopped");
+        const icon = liveStatus === "running" ? "🟢" : liveStatus === "paused" ? "⏸️" : liveStatus === "error" ? "🔴" : "⚪";
+        const labelStatus = liveStatus === "running" ? "RUNNING (ONLINE)" : liveStatus === "paused" ? "PAUSED" : liveStatus === "error" ? "ERROR" : "STOPPED";
         const wsDir = getBotWorkspaceDir(b.id);
         const codeType = fs.existsSync(path.join(wsDir, "index.js")) ? "JS" : fs.existsSync(path.join(wsDir, "bot.py")) ? "PY" : "Template";
         const err = b.last_error && !b.last_error.startsWith("{") ? `\n   ⚠️ <i>${contestHtml(b.last_error)}</i>` : "";
-        return `${i + 1}. ${icon} <b>${contestHtml(b.bot_label)}</b> — <code>${b.status.toUpperCase()}</code> (${codeType})\n   🔑 Token: <code>${maskToken(b.bot_token)}</code>${err}`;
+        return `${i + 1}. ${icon} <b>${contestHtml(b.bot_label)}</b> — <b>${labelStatus}</b> (${codeType})\n   🔑 Token: <code>${maskToken(b.bot_token)}</code>${err}`;
       }).join("\n\n")
     : "<i>Abhi koi bot add nahi kiya gaya hai.</i>";
 
   const buttons = [];
-  if (isPaid && !hasActive && !isOwner(ctx)) {
+  if (isPaidPlan && !hasActive && !isOwner(ctx)) {
     buttons.push([
       Markup.button.callback(`🚀 Activate Hosting (₹${price.toFixed(2)} · ${criteriaLabel(criteria)})`, "host_buy_dynamic")
     ]);
+    if (!trialUsed) {
+      buttons.push([
+        Markup.button.callback("🎁 Start 2-Day Free Trial (1 Bot)", "host_start_trial")
+      ]);
+    }
   } else {
-    buttons.push([Markup.button.callback("➕ Add Bot (Token)", "host_add_bot")]);
+    // Limitation: 1 purchase / plan = 1 hosted bot only (Owner bypasses limit)
+    if (isOwner(ctx) || myBots.length < 1) {
+      buttons.push([Markup.button.callback("➕ Add Bot (Limit: 1)", "host_add_bot")]);
+    }
     for (const b of myBots) {
+      const isLive = hostedBotRunners.has(Number(b.id));
+      const liveStatus = isLive ? "running" : (b.status || "stopped");
       const row = [];
-      if (b.status === "running") {
-        row.push(Markup.button.callback(`⏹️ Stop ${safeSlice(b.bot_label, 10)}`, `host_stop:${b.id}`));
+      if (liveStatus === "running") {
+        row.push(Markup.button.callback(`⏸️ Pause`, `host_pause:${b.id}`));
+        row.push(Markup.button.callback(`⏹️ Stop`, `host_stop:${b.id}`));
+      } else if (liveStatus === "paused") {
+        row.push(Markup.button.callback(`▶️ Resume`, `host_start:${b.id}`));
+        row.push(Markup.button.callback(`⏹️ Stop`, `host_stop:${b.id}`));
       } else {
         row.push(Markup.button.callback(`▶️ Start ${safeSlice(b.bot_label, 10)}`, `host_start:${b.id}`));
       }
@@ -3196,13 +3231,44 @@ async function showHostingMenu(ctx) {
   return ctx.reply(
     `🌐 <b>ZYNTRA HOSTING</b>\n\n` +
     `${statusLine}\n` +
-    `💰 <b>Price:</b> ${isPaid ? `₹${price.toFixed(2)} (${criteriaLabel(criteria)})` : "🟢 Free"}\n` +
+    `💰 <b>Price:</b> ${isPaidPlan ? `₹${price.toFixed(2)} (${criteriaLabel(criteria)})` : "🟢 Free"}\n` +
+    `📦 <b>Bot Limit:</b> <b>${myBots.length}/1</b> per purchase\n` +
     `💵 <b>Aapka Wallet:</b> ₹${bal.total.toFixed(2)} (🟡 ₹${bal.deposit.toFixed(2)} + 🟢 ₹${bal.winning.toFixed(2)})\n\n` +
     `🤖 <b>My Hosted Bots:</b>\n${botText}\n\n` +
-    `<i>💡 Aap apna <b>.js / .py</b> code upload kar sakte hain ya <b>Template Config</b> (Welcome/Auto-Reply) edit kar sakte hain.</i>`,
+    `<i>💡 Ek purchase mein sirf <b>1 bot</b> add ho sakta hai. 2-day free trial sirf ek baar milta hai.</i>`,
     { parse_mode: "HTML", ...Markup.inlineKeyboard(buttons) }
   );
 }
+
+bot.action("host_start_trial", async ctx => {
+  const uid = String(ctx.from.id);
+  const cfg = await getToolConfig("hosting");
+  if (!cfg || !cfg.is_enabled) {
+    return ctx.answerCbQuery("Hosting service abhi OFF hai.", { show_alert: true });
+  }
+  const access = await getUserToolAccess(uid, "hosting");
+  const { trialUsed } = getHostingTrialMeta(access);
+  if (trialUsed) {
+    return ctx.answerCbQuery("2-day free trial pehle hi use ho chuka hai.", { show_alert: true });
+  }
+  const expiresAt = new Date(Date.now() + HOSTING_TRIAL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  await upsertUserToolAccess(uid, "hosting", {
+    usage_count: Number(access?.usage_count || 0) + 1,
+    expires_at: expiresAt,
+    lifetime_unlocked: false,
+    trial_used: true,
+    is_trial: true
+  });
+  await ctx.answerCbQuery("🎁 2-Day Free Trial activated!");
+  await ctx.reply(
+    `🎁 <b>2-DAY FREE TRIAL ACTIVATED!</b>\n\n` +
+    `🌐 Service: <b>Hosting</b> (1 Bot Limit)\n` +
+    `⏳ Valid Till: <b>${formatDate(expiresAt)}</b>\n\n` +
+    `<i>2 days khatam hone par hosting automatically stop ho jayegi aur notification aa jayega. Ye trial dobara nahi milega.</i>`,
+    { parse_mode: "HTML" }
+  );
+  return showHostingMenu(ctx);
+});
 
 bot.action("host_menu_refresh", async ctx => {
   await ctx.answerCbQuery("Refreshing...");
@@ -3242,6 +3308,11 @@ bot.action(/^host_edit_tpl:(\d+)$/, async ctx => {
 });
 
 bot.action("host_add_bot", async ctx => {
+  const uid = String(ctx.from.id);
+  const myBots = await getUserHostings(uid);
+  if (!isOwner(ctx) && myBots.length >= 1) {
+    return ctx.answerCbQuery("Ek purchase mein sirf 1 bot add ho sakta hai.", { show_alert: true });
+  }
   await ctx.answerCbQuery();
   setSession(ctx, { action: "hosting_add_token", channel: getSession(ctx)?.channel || null, admin: Boolean(getSession(ctx)?.admin) });
   return ctx.reply(
@@ -3263,6 +3334,7 @@ bot.action(/^host_start:(\d+)$/, async ctx => {
   if (!res.ok) {
     return ctx.reply(`❌ Bot start nahi hua:\n<code>${contestHtml(res.error)}</code>`, { parse_mode: "HTML" });
   }
+  await ctx.reply(`🟢 <b>${contestHtml(row.bot_label)}</b> ab <b>RUNNING (ONLINE)</b> hai!`, { parse_mode: "HTML" });
   return showHostingMenu(ctx);
 });
 
@@ -3270,6 +3342,13 @@ bot.action(/^host_stop:(\d+)$/, async ctx => {
   const id = Number(ctx.match[1]);
   await stopHostedBotRuntime(id);
   await ctx.answerCbQuery("⏹️ Bot stopped!");
+  return showHostingMenu(ctx);
+});
+
+bot.action(/^host_pause:(\d+)$/, async ctx => {
+  const id = Number(ctx.match[1]);
+  await pauseHostedBotRuntime(id);
+  await ctx.answerCbQuery("⏸️ Bot paused!");
   return showHostingMenu(ctx);
 });
 
@@ -3317,20 +3396,23 @@ bot.action("host_buy_dynamic", async ctx => {
   else if (criteria === "monthly") expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
   else if (criteria === "lifetime") lifetimeUnlocked = true;
 
+  const prevAccess = await getUserToolAccess(uid, "hosting");
   await upsertUserToolAccess(uid, "hosting", {
-    usage_count: 0,
+    usage_count: Number(prevAccess?.usage_count || 0),
     expires_at: expiresAt,
-    lifetime_unlocked: lifetimeUnlocked
+    lifetime_unlocked: lifetimeUnlocked,
+    trial_used: Boolean(prevAccess?.trial_used) || Number(prevAccess?.usage_count || 0) > 0,
+    is_trial: false
   });
 
   await ctx.answerCbQuery("✅ Hosting activated!");
   await ctx.reply(
     `✅ <b>HOSTING ACTIVATED!</b>\n\n` +
-    `🌐 Service: <b>Hosting</b>\n` +
+    `🌐 Service: <b>Hosting</b> (Limit: 1 Bot)\n` +
     `💰 Paid: <b>₹${price.toFixed(2)}</b> (New Balance: ₹${deduction.balance.total.toFixed(2)})\n` +
     `📅 Plan: <b>${criteriaLabel(criteria)}</b>\n` +
     (expiresAt ? `⏳ Valid Till: <b>${formatDate(expiresAt)}</b>\n\n` : "\n") +
-    `<i>Ab neeche <b>➕ Add Bot (Token)</b> dabakar apna bot host karein.</i>`,
+    `<i>Ab neeche <b>➕ Add Bot (Limit: 1)</b> dabakar apna bot host karein.</i>`,
     { parse_mode: "HTML" }
   );
   return showHostingMenu(ctx);
@@ -3351,6 +3433,7 @@ async function processDuePlanExpiries() {
       const t = await getToolConfig(row.tool_key).catch(() => null);
       const itemName = t?.tool_name || row.tool_key;
       const isHosting = row.tool_key === "hosting";
+      const wasTrial = Boolean(row.is_trial);
 
       if (isHosting) {
         await stopAllUserHostedBots(row.telegram_id).catch(() => {});
@@ -3358,17 +3441,26 @@ async function processDuePlanExpiries() {
 
       await supabaseTable(
         `zyntra_tool_access?telegram_id=eq.${encodeURIComponent(row.telegram_id)}&tool_key=eq.${encodeURIComponent(row.tool_key)}`,
-        { method: "PATCH", body: { expires_at: null, lifetime_unlocked: false, updated_at: new Date().toISOString() } }
+        {
+          method: "PATCH",
+          body: {
+            expires_at: null,
+            lifetime_unlocked: false,
+            is_trial: false,
+            trial_used: wasTrial ? true : Boolean(row.trial_used),
+            updated_at: new Date().toISOString()
+          }
+        }
       ).catch(() => {});
 
-      await bot.telegram.sendMessage(
-        row.telegram_id,
-        `⚠️ <b>Monthly Plan Expired</b>\n\n` +
-        `${isHosting ? "🌐" : "🛠️"} Service: <b>${contestHtml(itemName)}</b>\n` +
-        `📌 Aapka plan expire ho chuka hai aur service automatically band kar di gayi hai.\n\n` +
-        `<i>Dobara start karne ke liye ${isHosting ? "<b>🌐 Hosting</b>" : "<b>🛠️ Tools</b>"} mein jakar renew karein.</i>`,
-        { parse_mode: "HTML" }
-      ).catch(() => {});
+      const msgTitle = isHosting && wasTrial
+        ? "⚠️ <b>2-Day Free Trial Expired</b>"
+        : "⚠️ <b>Hosting Plan Expired</b>";
+      const msgBody = isHosting
+        ? `${msgTitle}\n\n🌐 Service: <b>Hosting</b>\n📌 Aapka ${wasTrial ? "2-day free trial" : "plan"} expire ho chuka hai aur hosted bot automatically stop kar diya gaya gaya hai.\n\n<i>Dobara chalane ke liye <b>🌐 Hosting</b> mein jakar plan purchase karein.</i>`
+        : `⚠️ <b>Monthly Plan Expired</b>\n\n🛠️ Service: <b>${contestHtml(itemName)}</b>\n📌 Aapka plan expire ho chuka hai aur service automatically band kar di gayi hai.\n\n<i>Dobara start karne ke liye <b>🛠️ Tools</b> mein jakar renew karein.</i>`;
+
+      await bot.telegram.sendMessage(row.telegram_id, msgBody, { parse_mode: "HTML" }).catch(() => {});
     }
   } catch (e) {
     console.error("Plan expiry sweep error:", e?.message || e);
@@ -4500,7 +4592,10 @@ async function updateContestLeaderboard(contestId) {
     const post=old[i];
     if (post) {
       await bot.telegram.editMessageText(post.telegram_chat_id, Number(post.telegram_message_id), undefined, chunks[i], {parse_mode:'HTML'}).catch(async e => {
-        console.error('Leaderboard edit failed:', e?.description || e?.message || e);
+        const desc = String(e?.description || e?.message || '');
+        if (!desc.includes('message is not modified')) {
+          console.error('Leaderboard edit failed:', desc);
+        }
       });
     } else {
       const msg=await bot.telegram.sendMessage(channel.channel_id, chunks[i], {parse_mode:'HTML'});
@@ -6924,6 +7019,11 @@ bot.on("text", async ctx => {
       return showHostingMenu(ctx);
     }
     if (session.action === "hosting_add_token") {
+      const existingBots = await getUserHostings(uid);
+      if (!isOwner(ctx) && existingBots.length >= 1) {
+        setSession(ctx, { action: "active_channel", channel: session.channel || null, admin: Boolean(session.admin) });
+        return ctx.reply("❌ Ek purchase mein sirf <b>1 bot</b> hi add ho sakta hai.", { parse_mode: "HTML" });
+      }
       const token = text.trim();
       if (!/^\d{6,15}:[A-Za-z0-9_-]{25,60}$/.test(token)) {
         return ctx.reply("❌ Valid Bot Token nahi hai. @BotFather format bhejein (example: 1234567890:AAH...xyz). Cancel: /cancel");
@@ -7661,6 +7761,10 @@ bot.action("pause_save", async ctx => {
 
 /* Dedicated error handler */
 bot.catch((error, ctx) => {
+  if (error?.name === "TimeoutError" || String(error?.message || "").includes("timed out")) {
+    console.warn("Telegram handler timeout (ignored for user):", error?.message);
+    return;
+  }
   console.error("Telegram update error:", {message:error?.message, code:error?.code, description:error?.description, response:error?.response, stack:error?.stack});
 
   if (ctx?.chat) {
