@@ -3118,11 +3118,21 @@ async function startHostedBotRuntime(row) {
       if (c.message.text === "/ping") return c.reply("🏓 Pong! Bot is running.");
       if (autoReply && !c.message.text.startsWith("/")) return c.reply(autoReply);
     });
-    await child.launch({ dropPendingUpdates: true });
+    // First validate token & clear any stale webhook so polling doesn't hang or conflict
+    await child.telegram.getMe();
+    await child.telegram.deleteWebhook({ drop_pending_updates: true }).catch(() => {});
     hostedBotRunners.set(id, { bot: child, telegramId: String(row.telegram_id), label: row.bot_label, mode: "template" });
+    void child.launch({ dropPendingUpdates: true }).catch(async err => {
+      hostedBotRunners.delete(id);
+      const msg = String(err?.description || err?.message || "Polling stopped").slice(0, 200);
+      await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}`, {
+        method: "PATCH",
+        body: { status: "error", last_error: msg, updated_at: new Date().toISOString() }
+      }).catch(() => {});
+    });
     await supabaseTable(`zyntra_user_hosted_bots?id=eq.${id}`, {
       method: "PATCH",
-      body: { status: "running", updated_at: new Date().toISOString() }
+      body: { status: "running", last_error: null, updated_at: new Date().toISOString() }
     }).catch(() => {});
     return { ok: true };
   } catch (e) {
@@ -3335,6 +3345,7 @@ bot.action(/^host_start:(\d+)$/, async ctx => {
     return ctx.reply(`❌ Bot start nahi hua:\n<code>${contestHtml(res.error)}</code>`, { parse_mode: "HTML" });
   }
   await ctx.reply(`🟢 <b>${contestHtml(row.bot_label)}</b> ab <b>RUNNING (ONLINE)</b> hai!`, { parse_mode: "HTML" });
+  if (ctx.callbackQuery?.message) await ctx.deleteMessage().catch(() => {});
   return showHostingMenu(ctx);
 });
 
@@ -3342,6 +3353,7 @@ bot.action(/^host_stop:(\d+)$/, async ctx => {
   const id = Number(ctx.match[1]);
   await stopHostedBotRuntime(id);
   await ctx.answerCbQuery("⏹️ Bot stopped!");
+  if (ctx.callbackQuery?.message) await ctx.deleteMessage().catch(() => {});
   return showHostingMenu(ctx);
 });
 
@@ -3349,6 +3361,7 @@ bot.action(/^host_pause:(\d+)$/, async ctx => {
   const id = Number(ctx.match[1]);
   await pauseHostedBotRuntime(id);
   await ctx.answerCbQuery("⏸️ Bot paused!");
+  if (ctx.callbackQuery?.message) await ctx.deleteMessage().catch(() => {});
   return showHostingMenu(ctx);
 });
 
