@@ -3040,6 +3040,13 @@ async function startHostedBotRuntime(row) {
   const wsDir = getBotWorkspaceDir(id);
   const entryJs = path.join(wsDir, "index.js");
   const entryPy = path.join(wsDir, "bot.py");
+  if (!fs.existsSync(entryJs) && !fs.existsSync(entryPy)) {
+    const savedCode = await getOwnerSetting(`hosted_code_${id}`, null).catch(() => null);
+    if (savedCode?.fileName && savedCode?.contentBase64) {
+      fs.mkdirSync(wsDir, { recursive: true });
+      fs.writeFileSync(path.join(wsDir, savedCode.fileName), Buffer.from(savedCode.contentBase64, "base64"));
+    }
+  }
 
   try {
     if (fs.existsSync(entryJs)) {
@@ -3433,6 +3440,28 @@ bot.action("host_buy_dynamic", async ctx => {
   );
   return showHostingMenu(ctx);
 });
+
+async function restoreRunningHostedBots() {
+  try {
+    const rows = await supabaseTable(
+      `zyntra_user_hosted_bots?select=*&status=eq.running&order=id.asc&limit=50`
+    ).catch(() => []);
+    for (const row of rows || []) {
+      const access = await getUserToolAccess(row.telegram_id, "hosting").catch(() => null);
+      const cfg = await getToolConfig("hosting").catch(() => null);
+      const isPaid = Boolean(cfg?.is_premium && Number(cfg?.price) > 0);
+      const expiresAt = access?.expires_at ? new Date(access.expires_at).getTime() : 0;
+      const isActive = !isPaid || Boolean(access?.lifetime_unlocked) || expiresAt > Date.now();
+      if (!isActive) {
+        await stopHostedBotRuntime(row.id, "stopped");
+        continue;
+      }
+      await startHostedBotRuntime(row).catch(() => {});
+    }
+  } catch (e) {
+    console.warn("restoreRunningHostedBots skipped:", e?.message || e);
+  }
+}
 
 let planExpirySweepRunning = false;
 async function processDuePlanExpiries() {
@@ -6342,6 +6371,11 @@ bot.on('document', async ctx => {
     fs.mkdirSync(wsDir, { recursive: true });
     const targetName = fname.endsWith(".py") ? "bot.py" : "index.js";
     fs.writeFileSync(path.join(wsDir, targetName), buf);
+    await setOwnerSetting(`hosted_code_${Number(s.hostedBotId)}`, {
+      fileName: targetName,
+      contentBase64: buf.toString("base64"),
+      updated_at: new Date().toISOString()
+    }).catch(() => {});
     setSession(ctx, { action: "active_channel", channel: s.channel || null, admin: Boolean(s.admin) });
     let restarted = false;
     if (hostedBotRunners.has(Number(s.hostedBotId))) {
@@ -7901,6 +7935,7 @@ const server = app.listen(PORT, async () => {
     const planExpiryTimer = setInterval(processDuePlanExpiries, 60 * 1000);
     planExpiryTimer.unref?.();
     await processDuePlanExpiries();
+    await restoreRunningHostedBots();
 
   } catch (e) {
     console.error("Startup error:", e.message);
