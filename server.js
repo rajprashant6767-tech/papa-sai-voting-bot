@@ -6367,6 +6367,20 @@ bot.on('document', async ctx => {
     const link = await ctx.telegram.getFileLink(doc.file_id);
     const resp = await fetch(link.href);
     const buf = Buffer.from(await resp.arrayBuffer());
+    if (fname.endsWith(".py")) {
+      const pyText = buf.toString("utf8");
+      if (/^\s*(?:from\s+telegram|import\s+telegram|from\s+telebot|import\s+telebot|from\s+aiogram|import\s+aiogram|from\s+pyrogram|import\s+pyrogram)/m.test(pyText)) {
+        setSession(ctx, { action: "active_channel", channel: s.channel || null, admin: Boolean(s.admin) });
+        await ctx.reply(
+          "⚠️ <b>Is Python file mein external library detect hui hai</b> (<code>telegram</code> / <code>telebot</code> / <code>aiogram</code> / <code>pyrogram</code>), jo is hosting server par installed nahi hai — isliye <code>ModuleNotFoundError</code> aayega.\n\n" +
+          "✅ <b>Solution:</b>\n" +
+          "1. <b>Edit Welcome &amp; Auto-Reply</b> (No-Code Template mode) use karein, ya\n" +
+          "2. Zero-dependency Python (<code>urllib</code>) ya Node.js (<code>index.js</code>) file upload karein.",
+          { parse_mode: "HTML" }
+        );
+        return showHostingMenu(ctx);
+      }
+    }
     const wsDir = getBotWorkspaceDir(s.hostedBotId);
     fs.mkdirSync(wsDir, { recursive: true });
     const targetName = fname.endsWith(".py") ? "bot.py" : "index.js";
