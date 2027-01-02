@@ -2989,6 +2989,7 @@ bot.action(/^otool_freelimit:([a-z0-9_]+)$/, async ctx => {
 
 // ---------------- HOSTING + BILLING + CODE/TEMPLATE RUNNER + 2-DAY FREE TRIAL + AUTO-EXPIRY ----------------
 const hostedBotRunners = new Map(); // id -> { bot, proc, telegramId, label, mode }
+const hostedBotConfigs = new Map(); // id -> { welcome, autoReply }
 const HOSTED_BOTS_DIR = path.join(process.cwd(), "hosted_bots");
 const HOSTING_TRIAL_DAYS = 2;
 
@@ -3108,8 +3109,10 @@ async function startHostedBotRuntime(row) {
     }
 
     // Template / Config-based Telegraf runner
-    let cfg = {};
-    try { cfg = JSON.parse(row.last_error || "{}"); } catch {}
+    let cfg = hostedBotConfigs.get(id) || {};
+    if (!cfg.welcome && !cfg.autoReply && row.last_error && row.last_error.startsWith("{")) {
+      try { cfg = JSON.parse(row.last_error); hostedBotConfigs.set(id, cfg); } catch {}
+    }
     const welcomeMsg = cfg.welcome || `🤖 ${row.bot_label} is online & hosted via Zyntra Bot!`;
     const autoReply = cfg.autoReply || "";
     const child = new Telegraf(row.bot_token);
@@ -6340,7 +6343,20 @@ bot.on('document', async ctx => {
     const targetName = fname.endsWith(".py") ? "bot.py" : "index.js";
     fs.writeFileSync(path.join(wsDir, targetName), buf);
     setSession(ctx, { action: "active_channel", channel: s.channel || null, admin: Boolean(s.admin) });
-    await ctx.reply(`✅ Code saved as <code>${targetName}</code>! Ab <b>▶️ Start</b> dabakar run karein.`, { parse_mode: "HTML" });
+    let restarted = false;
+    if (hostedBotRunners.has(Number(s.hostedBotId))) {
+      const rows = await supabaseTable(`zyntra_user_hosted_bots?select=*&id=eq.${Number(s.hostedBotId)}&limit=1`).catch(() => []);
+      if (rows?.[0]) {
+        const r = await startHostedBotRuntime(rows[0]);
+        restarted = Boolean(r?.ok);
+      }
+    }
+    await ctx.reply(
+      restarted
+        ? `✅ Code saved as <code>${targetName}</code> aur bot <b>auto-restart</b> ho gaya!`
+        : `✅ Code saved as <code>${targetName}</code>! Ab <b>▶️ Start</b> dabakar run karein.`,
+      { parse_mode: "HTML" }
+    );
     return showHostingMenu(ctx);
   }
   if (s.action !== 'zyntra_ai_chat') return;
@@ -7022,13 +7038,23 @@ bot.on("text", async ctx => {
     }
     if (session.action === "hosting_edit_autoreply") {
       const autoReply = text.trim().toUpperCase() === "NONE" ? "" : text.slice(0, 500);
-      const payloadJson = JSON.stringify({ welcome: session.welcomeText || "", autoReply });
-      await supabaseTable(`zyntra_user_hosted_bots?id=${Number(session.hostedBotId)}`, {
+      const botId = Number(session.hostedBotId);
+      const tplCfg = { welcome: session.welcomeText || "", autoReply };
+      hostedBotConfigs.set(botId, tplCfg);
+      // Remove any custom uploaded script so template config takes effect on Start
+      const wsDir = getBotWorkspaceDir(botId);
+      fs.rmSync(path.join(wsDir, "index.js"), { force: true });
+      fs.rmSync(path.join(wsDir, "bot.py"), { force: true });
+      await supabaseTable(`zyntra_user_hosted_bots?id=eq.${botId}`, {
         method: "PATCH",
-        body: { last_error: payloadJson, updated_at: new Date().toISOString() }
+        body: { last_error: JSON.stringify(tplCfg), updated_at: new Date().toISOString() }
       }).catch(() => {});
+      if (hostedBotRunners.has(botId)) {
+        const rows = await supabaseTable(`zyntra_user_hosted_bots?select=*&id=eq.${botId}&limit=1`).catch(() => []);
+        if (rows?.[0]) await startHostedBotRuntime(rows[0]);
+      }
       setSession(ctx, { action: "active_channel", channel: session.channel || null, admin: Boolean(session.admin) });
-      await ctx.reply("✅ Template config save ho gaya! Ab <b>▶️ Start</b> dabakar apply karein.", { parse_mode: "HTML" });
+      await ctx.reply("✅ Template config save ho gaya! Agar bot chal raha tha to auto-restart ho gaya, warna <b>▶️ Start</b> dabayein.", { parse_mode: "HTML" });
       return showHostingMenu(ctx);
     }
     if (session.action === "hosting_add_token") {
